@@ -5,10 +5,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::CHATGPT_CONNECTOR_SETTINGS_URL;
 use crate::mascot::{TUI_MASCOT_BLOCK_HEIGHT, TUI_MASCOT_BLOCK_WIDTH, render_tui_lines};
-use crate::palette::TUI_PALETTE;
+use crate::palette::{Palette, TUI_PALETTE};
 use crate::perf_metrics;
 use crate::state::{AppState, FlowLane};
-use crate::tui::chrome::{draw_tui_header, render_toast};
+use crate::tui::chrome::{draw_footer_version, draw_tui_title, render_toast};
 use crate::tui::flow::{
     active_bootstrap_status_flow, flow_bootstrap_status_lines, flow_lane_left_label,
     flow_lane_spans, flow_turn_usage_spans, latest_flow_action, should_display_flow_row,
@@ -17,7 +17,8 @@ use crate::tui::flow::{
 use crate::tui::logs::MCP_URL_MASK;
 use crate::tui::logs::{LogView, localize_log_message, mask_secret_log_message, wrap_log_message};
 use crate::tui::text::{
-    mcp_url_reveal_bar_segments, mcp_url_reveal_seconds, pad_right_to_cell_width, trim_line,
+    mcp_url_reveal_bar_segments, mcp_url_reveal_seconds, pad_right_to_cell_width,
+    terminal_cell_width, trim_line,
 };
 use crate::tui::usage_table::usage_table_lines;
 
@@ -39,6 +40,142 @@ pub(crate) fn format_last_tool_call_elapsed(
     } else {
         format!("{:.1} s", elapsed_ms as f64 / 1_000.0)
     }
+}
+
+/// Browser state dot. Explicit RGB keeps it readable on the monochrome palette.
+fn browser_status_dot(app: &AppState, palette: &Palette) -> (&'static str, Color) {
+    if app.devtools_running {
+        ("●", Color::Rgb(115, 165, 135))
+    } else if app.mode.browser_enabled() {
+        ("○", Color::Rgb(188, 141, 94))
+    } else {
+        ("○", palette.muted_fg)
+    }
+}
+
+/// Compact Browsers form for a short status panel: the state dot plus the
+/// selected browser name (no debug target, no other browsers), appended to the
+/// SYSTEM row. Returns nothing when even the dot does not fit in `room` cells.
+fn browsers_compact_spans(app: &AppState, palette: &Palette, room: usize) -> Vec<Span<'static>> {
+    let (dot, dot_color) = browser_status_dot(app, palette);
+    // Separator (3) + dot (1) must fit; the name needs a space and a few cells.
+    if room < 4 {
+        return Vec::new();
+    }
+    let mut spans = vec![
+        Span::raw("   "),
+        Span::styled(dot, Style::default().fg(dot_color)),
+    ];
+    if let Some(browser) = app.selected_browser.as_ref()
+        && room >= 4 + 1 + 4
+    {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            trim_line(&browser.name, room - 4 - 1),
+            Style::default().fg(palette.primary_fg),
+        ));
+    }
+    spans
+}
+
+/// Single consolidated "Browsers" status row: a state dot (running / enabled
+/// but not running / off), the selected browser (with its debug target only
+/// for an active port target; the bridge connects by URL, never for "pipe")
+/// and the other detected browsers, collapsing to " +N" when out of room.
+pub(crate) fn status_browsers_line(
+    app: &AppState,
+    palette: &Palette,
+    status_width: usize,
+    label_style: Style,
+) -> Line<'static> {
+    const GAP: &str = "  ";
+    let label = app.ui_language.text("Browsers", "瀏覽器");
+    let selected = app.selected_browser.as_ref();
+    let selected_text = selected.map_or_else(
+        || "--".to_owned(),
+        |browser| {
+            if browser.remote_debug_active
+                && let Some(target) = browser
+                    .remote_debug_target
+                    .as_deref()
+                    .filter(|target| *target != "pipe")
+            {
+                format!("{} ({target})", browser.name)
+            } else {
+                browser.name.clone()
+            }
+        },
+    );
+    let others: Vec<_> = app
+        .detected_browsers
+        .iter()
+        .filter(|browser| selected.is_none_or(|selected| browser.name != selected.name))
+        .collect();
+    let gap = terminal_cell_width(GAP);
+    let others_width: usize = others
+        .iter()
+        .map(|browser| gap + terminal_cell_width(&browser.name))
+        .sum();
+    let (dot, dot_color) = browser_status_dot(app, palette);
+    let dot_width = terminal_cell_width(dot) + 1;
+    let selected_width = terminal_cell_width(&selected_text);
+    let label_width =
+        if STATUS_LABEL_WIDTH + 3 + dot_width + selected_width + others_width <= status_width {
+            STATUS_LABEL_WIDTH
+        } else {
+            terminal_cell_width(label)
+        };
+    let value_width = status_width.saturating_sub(label_width + 3 + dot_width);
+    let selected_text = trim_line(&selected_text, value_width);
+    let mut remaining = value_width.saturating_sub(terminal_cell_width(&selected_text));
+    let muted = Style::default().fg(palette.muted_fg);
+    let mut spans = vec![
+        Span::styled(
+            format!("  {} ", pad_right_to_cell_width(label, label_width)),
+            label_style,
+        ),
+        Span::styled(dot, Style::default().fg(dot_color)),
+        Span::raw(" "),
+        Span::styled(
+            selected_text,
+            if selected.is_some() {
+                Style::default().fg(palette.primary_fg)
+            } else {
+                muted
+            },
+        ),
+    ];
+
+    let summarize = others_width > remaining;
+    for (index, browser) in others.iter().enumerate() {
+        let tail = others.len() - index - 1;
+        let suffix_width = if summarize && tail > 0 {
+            format!(" +{tail}").len()
+        } else {
+            0
+        };
+        let name_width = gap + terminal_cell_width(&browser.name);
+        if name_width + suffix_width > remaining {
+            let note = format!(" +{}", tail + 1);
+            if note.len() <= remaining {
+                spans.push(Span::styled(note, muted));
+            }
+            break;
+        }
+        spans.extend([
+            Span::raw(GAP),
+            Span::styled(
+                browser.name.clone(),
+                if browser.mcp_supported {
+                    muted
+                } else {
+                    muted.add_modifier(Modifier::DIM)
+                },
+            ),
+        ]);
+        remaining -= name_width;
+    }
+    Line::from(spans)
 }
 
 pub(crate) fn draw_ui(
@@ -85,8 +222,8 @@ pub(crate) fn draw_ui(
         ])
         .split(area);
 
-    // ── Header ──
-    draw_tui_header(
+    // ── Header ── (the version label lives in the keys footer below)
+    draw_tui_title(
         f,
         chunks[0],
         &palette,
@@ -143,7 +280,10 @@ pub(crate) fn draw_ui(
             status_label_style,
         )
     };
-    let status_content_height = status_height.saturating_sub(4) as usize;
+    // Use the height the layout really grants: on short terminals the fixed
+    // status height is squeezed by the logs minimum, and counting the
+    // nominal one would clip the PERF/HOST tail instead of dropping blanks.
+    let status_content_height = chunks[1].height.saturating_sub(4) as usize;
     let flow_block_lines = 1;
 
     let muted_style = Style::default().fg(palette.muted_fg);
@@ -159,13 +299,16 @@ pub(crate) fn draw_ui(
             })
             .add_modifier(Modifier::BOLD)
     };
-    let devtools_indicator = if app.devtools_running {
-        ("✓", Style::default().fg(palette.success_fg))
-    } else if app.mode.browser_enabled() {
-        ("×", Style::default().fg(palette.danger_fg))
-    } else {
-        ("-", Style::default().fg(palette.muted_fg))
-    };
+    // Width of the status text area: the status column (the mascot column
+    // takes its fixed share from 120 columns up) minus borders and margins.
+    let status_width = usize::from(
+        if area.width >= 120 {
+            area.width.saturating_sub(TUI_MASCOT_BLOCK_WIDTH)
+        } else {
+            area.width
+        }
+        .saturating_sub(2 + 4),
+    );
     // One bounded snapshot per redraw: copy under the lock, sort on the stack.
     let perf = perf_metrics::snapshot();
 
@@ -181,11 +324,6 @@ pub(crate) fn draw_ui(
             Span::styled(
                 if app.ngrok_running { "✓" } else { "×" },
                 health_style(app.ngrok_running),
-            ),
-            Span::styled("   DEVTOOLS ", muted_style),
-            Span::styled(
-                devtools_indicator.0,
-                devtools_indicator.1.add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("   {} ", ui_language.text("MODE", "模式")),
@@ -259,6 +397,29 @@ pub(crate) fn draw_ui(
     // Blank separators between sections only while everything still fits,
     // including the flow row (blank + row) below; short terminals drop them
     // before losing the flow row or clipping the PERF/HOST tail.
+    //
+    // When the mandatory rows alone exceed the panel (short terminal,
+    // expanded usage history, 504 streak), content degrades in a fixed
+    // priority order so PERF/HOST at the bottom never get clipped:
+    //   1. blank separators and the flow row go first (above);
+    //   2. the Browsers row folds into a compact dot + name on the SYSTEM row;
+    //   3. the USAGE table keeps its header and first row and loses its tail.
+    // SYSTEM, ACTIVITY, the 504 streak line and PERF/HOST are never dropped.
+    let mut system_section = system_section;
+    let mut usage_section = usage_section;
+    let browsers_line = status_browsers_line(app, &palette, status_width, status_label_style);
+    let fixed_lines = system_section.len() + perf_section.len();
+    let all_lines = fixed_lines + 1 + usage_section.len();
+    if all_lines <= status_content_height {
+        system_section.insert(1, browsers_line);
+    } else {
+        let room = status_width.saturating_sub(system_section[0].width());
+        system_section[0]
+            .spans
+            .extend(browsers_compact_spans(app, &palette, room));
+        let usage_room = status_content_height.saturating_sub(fixed_lines);
+        usage_section.truncate(usage_room.max(2));
+    }
     let sections = [system_section, usage_section, perf_section];
     let section_line_count: usize = sections.iter().map(Vec::len).sum();
     let flow_reserve = if show_flow_panel { 2 } else { 0 };
@@ -576,7 +737,9 @@ pub(crate) fn draw_ui(
         Span::styled("[u]", Style::default().fg(palette.key_fg)),
         Span::raw(ui_language.text(" History", " 用量歷史")),
     ];
-    let keys = Paragraph::new(Line::from(key_spans)).block(
+    let keys_line = Line::from(key_spans);
+    let keys_width = keys_line.width();
+    let keys = Paragraph::new(keys_line).block(
         Block::default()
             .title(ui_language.text(" Keys ", " 按鍵 "))
             .borders(Borders::ALL)
@@ -584,6 +747,18 @@ pub(crate) fn draw_ui(
             .border_style(Style::default().fg(palette.border_fg)),
     );
     f.render_widget(keys, chunks[2]);
+    let keys_inner = Rect::new(
+        chunks[2].x + 1,
+        chunks[2].y + 1,
+        chunks[2].width.saturating_sub(2),
+        chunks[2].height.saturating_sub(2).min(1),
+    );
+    // Mirror the two-cell left padding of the shortcut text on the right.
+    let keys_row = Rect {
+        width: keys_inner.width.saturating_sub(2),
+        ..keys_inner
+    };
+    draw_footer_version(f, keys_row, &palette, keys_width + 1);
 
     // ── Logs ──
     const LOG_PREFIX_WIDTH: usize = 16;

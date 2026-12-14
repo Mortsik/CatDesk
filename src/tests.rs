@@ -103,7 +103,7 @@ fn mode_select_renders_english_and_traditional_chinese() {
     assert!(chinese_compact.contains("控制瀏覽器"));
     assert!(chinese_compact.contains("語言：繁體中文"));
     assert!(!chinese_compact.contains("主題"));
-    assert!(chinese_compact.contains("工具模式多工具"));
+    assert!(chinese_compact.contains("工具模式：多工具"));
     assert!(chinese_compact.contains("離開"));
 }
 
@@ -1711,4 +1711,581 @@ fn settings_sandbox_row_shows_state_and_disable_warning() {
 
     let disabled = render(false, false);
     assert!(disabled.contains("[disabled]"));
+}
+
+fn detected_browser(
+    name: &str,
+    mcp_supported: bool,
+    active: bool,
+    target: Option<&str>,
+) -> crate::browser::DetectedBrowser {
+    crate::browser::DetectedBrowser {
+        name: name.to_string(),
+        binary: name.to_lowercase(),
+        path: format!("/usr/bin/{}", name.to_lowercase()),
+        remote_debugging: mcp_supported,
+        remote_debug_hint: String::new(),
+        mcp_supported,
+        support_note: String::new(),
+        remote_debug_active: active,
+        remote_debug_target: target.map(str::to_string),
+        remote_debug_pid: None,
+    }
+}
+
+fn draw_dashboard_text(app: &AppState, width: u16, height: u16) -> (Terminal<TestBackend>, String) {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("create terminal");
+    terminal
+        .draw(|frame| {
+            draw_ui(
+                frame,
+                app,
+                0,
+                Duration::ZERO,
+                0,
+                true,
+                &mut None,
+                None,
+                None,
+                &HashMap::new(),
+            )
+        })
+        .expect("draw dashboard");
+    let text = terminal_buffer_text(&terminal);
+    (terminal, text)
+}
+
+fn browser_test_app(tag: &str) -> (AppState, std::path::PathBuf) {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let workspace = std::env::temp_dir().join(format!("catdesk-{tag}-{unique}"));
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let app = AppState::new_for_test(
+        3200,
+        workspace.to_string_lossy().into_owned(),
+        workspace.join("config.toml"),
+    )
+    .expect("create app");
+    (app, workspace)
+}
+
+/// Wide glyphs leave blank cells behind in the buffer; compare without spaces.
+fn squash(text: &str) -> String {
+    text.replace(' ', "")
+}
+
+/// First rendered row containing `label`, ignoring the blank cells wide glyphs leave.
+fn row_with<'a>(text: &'a str, label: &str) -> &'a str {
+    text.lines()
+        .find(|line| squash(line).contains(&squash(label)))
+        .unwrap_or_else(|| panic!("missing row {label}: {text}"))
+}
+
+/// The Browsers status row: its label followed by a state dot. (The zh label
+/// "瀏覽器" is also the Browser mode value on the SYSTEM row, so the dot disambiguates.)
+fn is_browsers_row(line: &str, label: &str) -> bool {
+    let line = squash(line);
+    line.contains(&format!("{}●", squash(label))) || line.contains(&format!("{}○", squash(label)))
+}
+
+fn browsers_row<'a>(text: &'a str, label: &str) -> &'a str {
+    text.lines()
+        .find(|line| is_browsers_row(line, label))
+        .unwrap_or_else(|| panic!("missing Browsers row: {text}"))
+}
+
+/// Foreground colour of the first `symbol` cell on the Browsers row labelled `row_label`.
+fn cell_color_at(
+    terminal: &Terminal<TestBackend>,
+    text: &str,
+    row_label: &str,
+    symbol: &str,
+) -> ratatui::style::Color {
+    let (row_index, row) = text
+        .lines()
+        .enumerate()
+        .find(|(_, line)| is_browsers_row(line, row_label))
+        .unwrap_or_else(|| panic!("missing row {row_label}: {text}"));
+    let buffer = terminal.backend().buffer();
+    let column = (0..buffer.area.width)
+        .find(|column| buffer[(*column, row_index as u16)].symbol() == symbol)
+        .unwrap_or_else(|| panic!("no {symbol} on row {row}"));
+    buffer[(column, row_index as u16)].fg
+}
+
+#[test]
+fn dashboard_shows_one_consolidated_browsers_row_at_all_sizes() {
+    use crate::state::Mode;
+    use ratatui::style::Color;
+
+    for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+        let label = language.text("Browsers", "瀏覽器");
+        for (width, height) in [(180, 44), (120, 40), (80, 24)] {
+            let case = format!("{language:?} {width}x{height}");
+            let (mut app, workspace) = browser_test_app("browsers-row");
+            app.ui_language = language;
+            app.detected_browsers = vec![
+                detected_browser("Chrome", true, true, Some("127.0.0.1:9222")),
+                detected_browser("Brave", true, false, None),
+                detected_browser("Safari", false, false, None),
+            ];
+            app.selected_browser = Some(app.detected_browsers[0].clone());
+
+            // Browser mode off: hollow muted dot.
+            app.mode = Mode::Computer;
+            let (terminal, text) = draw_dashboard_text(&app, width, height);
+            let row = browsers_row(&text, label).to_string();
+            assert!(row.contains('○'), "{case}: {text}");
+            assert_eq!(
+                cell_color_at(&terminal, &text, label, "○"),
+                crate::palette::TUI_PALETTE.muted_fg,
+                "{case}"
+            );
+            assert!(!text.contains("DEVTOOLS"), "{case}: {text}");
+            assert!(!squash(&text).contains("Remoteconnected") && !text.contains("遠端已連線"));
+            assert_eq!(
+                squash(&text).matches(&squash(label)).count(),
+                1,
+                "{case}: {text}"
+            );
+            // MCP / tunnel / mode info stays on its own row.
+            let system = row_with(&text, language.text("SYSTEM", "系統"));
+            assert!(
+                system.contains("MCP") && system.contains("NGROK"),
+                "{case}: {system}"
+            );
+            assert!(!is_browsers_row(system, label), "{case}: {system}");
+            // The tail of the status panel must not be pushed out.
+            assert!(
+                squash(&text).contains(language.text("HOST", "主機")),
+                "{case}: {text}"
+            );
+
+            // Browser mode enabled but the bridge is down: amber hollow dot.
+            app.mode = Mode::Browser;
+            let (terminal, text) = draw_dashboard_text(&app, width, height);
+            assert_eq!(
+                cell_color_at(&terminal, &text, label, "○"),
+                Color::Rgb(188, 141, 94),
+                "{case}"
+            );
+
+            // Running: filled green dot.
+            app.devtools_running = true;
+            let (terminal, text) = draw_dashboard_text(&app, width, height);
+            let row = browsers_row(&text, label).to_string();
+            assert!(row.contains('●') && !row.contains('○'), "{case}: {row}");
+            assert_eq!(
+                cell_color_at(&terminal, &text, label, "●"),
+                Color::Rgb(115, 165, 135),
+                "{case}"
+            );
+            let compact = squash(&row);
+            assert!(compact.contains("Chrome(127.0.0.1:9222)"), "{case}: {row}");
+            assert!(compact.contains("Brave"), "{case}: {row}");
+            let _ = std::fs::remove_dir_all(workspace);
+        }
+    }
+}
+
+#[test]
+fn browsers_line_formats_selection_target_and_collapses_the_rest() {
+    use crate::tui::dashboard::status_browsers_line;
+    let palette = crate::palette::TUI_PALETTE;
+    let style = ratatui::style::Style::default();
+    let (mut app, workspace) = browser_test_app("browsers-line");
+    let line_text = |app: &AppState, width: usize| {
+        status_browsers_line(app, &palette, width, style)
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    };
+
+    // Nothing detected or selected.
+    let empty = line_text(&app, 60);
+    assert!(
+        empty.contains("Browsers") && empty.trim_end().ends_with("--"),
+        "{empty}"
+    );
+
+    app.detected_browsers = vec![
+        detected_browser("Chrome", true, true, Some("pipe")),
+        detected_browser("Brave", true, false, None),
+        detected_browser("Safari", false, false, None),
+        detected_browser("Vivaldi", true, false, None),
+    ];
+    // A "pipe" target is not a port target: the name stays bare.
+    app.selected_browser = Some(app.detected_browsers[0].clone());
+    let pipe = line_text(&app, 80);
+    assert!(pipe.contains("Chrome") && !pipe.contains("pipe"), "{pipe}");
+    assert!(pipe.contains("Brave") && pipe.contains("Safari") && pipe.contains("Vivaldi"));
+
+    // Remote debugging without an active port target also stays bare.
+    app.detected_browsers[0].remote_debug_active = false;
+    app.detected_browsers[0].remote_debug_target = Some("127.0.0.1:9222".into());
+    app.selected_browser = Some(app.detected_browsers[0].clone());
+    assert!(!line_text(&app, 80).contains("9222"));
+
+    app.detected_browsers[0].remote_debug_active = true;
+    app.selected_browser = Some(app.detected_browsers[0].clone());
+    let active = line_text(&app, 80);
+    assert!(active.contains("Chrome (127.0.0.1:9222)"), "{active}");
+
+    // Out of room: the tail collapses to " +N" and never overflows.
+    let tight = line_text(&app, 49);
+    assert!(tight.contains(" +"), "{tight}");
+    assert!(terminal_cell_width(&tight) <= 49, "{tight}");
+    assert!(!tight.contains("Vivaldi"), "{tight}");
+
+    // The label pads to the shared status label width when there is room.
+    let roomy = line_text(&app, 80);
+    assert!(roomy.starts_with("  Browsers      "), "{roomy:?}");
+
+    // Unsupported browsers are dimmed, supported ones are not.
+    let line = status_browsers_line(&app, &palette, 80, style);
+    let modifier_of = |name: &str| {
+        line.spans
+            .iter()
+            .find(|span| span.content == name)
+            .unwrap_or_else(|| panic!("no span for {name}"))
+            .style
+            .add_modifier
+    };
+    assert!(modifier_of("Safari").contains(ratatui::style::Modifier::DIM));
+    assert!(!modifier_of("Brave").contains(ratatui::style::Modifier::DIM));
+
+    let _ = std::fs::remove_dir_all(workspace);
+}
+
+#[test]
+fn dashboard_chat_count_replaces_remote_connected_indicator() {
+    // The fork never had the upstream "Remote connected V/X" row; ACTIVITY
+    // CHATS counts live flows (an accurate metric) and must stay, while the
+    // remote flag only drives the flow-row placeholder.
+    for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+        let (mut app, workspace) = browser_test_app("no-remote-indicator");
+        app.ui_language = language;
+        let idle = draw_dashboard_text(&app, 180, 44).1;
+        assert!(squash(&idle).contains(&squash(language.text("awaiting connection", "等待連線"))));
+        assert!(squash(&idle).contains(&squash(language.text("CHATS", "聊天"))));
+        app.remote_connected = true;
+        let connected = draw_dashboard_text(&app, 180, 44).1;
+        assert!(
+            squash(&connected).contains(&squash(language.text("awaiting request", "等待請求")))
+        );
+        for text in [&idle, &connected] {
+            assert!(
+                !squash(text).contains("Remoteconnected") && !squash(text).contains("遠端已連線")
+            );
+        }
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+}
+
+#[test]
+fn dashboard_version_moves_from_header_to_keys_footer() {
+    let bare = build_info::version_label(build_info::VERSION, build_info::GIT_SHA);
+    let version = format!("CatDesk {bare}");
+    for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+        for (width, height) in [(180, 44), (120, 40), (80, 24)] {
+            let case = format!("{language:?} {width}x{height}");
+            let (mut app, workspace) = browser_test_app("version-footer");
+            app.ui_language = language;
+            let (_, text) = draw_dashboard_text(&app, width, height);
+            // The header row no longer carries the version, and it never
+            // appears twice.
+            let header = text.lines().nth(1).expect("header row");
+            assert!(!header.contains(&bare), "{case}: {header}");
+            assert!(text.matches(&bare).count() <= 1, "{case}: {text}");
+            let keys_row = row_with(&text, language.text("Quit", "離開"));
+            if width >= 120 {
+                // Right-aligned inside the Keys box with a 2-cell inset.
+                assert!(
+                    keys_row.ends_with(&format!("{version}  │")),
+                    "{case}: {keys_row}"
+                );
+            }
+            // Never overlapping the shortcut hints.
+            assert!(
+                squash(keys_row).contains(&squash(language.text("[u] History", "[u] 用量歷史"))),
+                "{case}: {keys_row}"
+            );
+            let _ = std::fs::remove_dir_all(workspace);
+        }
+    }
+}
+
+fn draw_launcher_text(language: UiLanguage, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("create terminal");
+    terminal
+        .draw(|frame| draw_mode_select(frame, ToolMode::MultiTools, language))
+        .expect("draw launcher");
+    terminal_buffer_text(&terminal)
+}
+
+#[test]
+fn launcher_frames_the_terminal_with_a_footer_and_right_aligned_version() {
+    let version = format!(
+        "CatDesk {}",
+        build_info::version_label(build_info::VERSION, build_info::GIT_SHA)
+    );
+    for (language, title, hints) in [
+        (
+            UiLanguage::English,
+            " Select mode ",
+            "[s] Settings   [l] Language: English   [q] Quit",
+        ),
+        (
+            UiLanguage::TraditionalChinese,
+            " 選擇模式 ",
+            "[s] 設定   [l] 語言：繁體中文   [q] 離開",
+        ),
+    ] {
+        for (width, height) in [(180, 44), (120, 40), (80, 24)] {
+            let case = format!("{language:?} {width}x{height}");
+            let text = draw_launcher_text(language, width, height);
+            let rows: Vec<&str> = text.lines().collect();
+            assert_eq!(rows.len(), usize::from(height), "{case}");
+            // The frame fills the terminal and the old 3-row header is gone.
+            assert!(
+                rows[0].starts_with('┌') && rows[0].ends_with('┐'),
+                "{case}: {}",
+                rows[0]
+            );
+            assert!(
+                squash(rows[0]).contains(&squash(title)),
+                "{case}: {}",
+                rows[0]
+            );
+            assert!(rows[usize::from(height) - 1].starts_with('└'), "{case}");
+            assert!(
+                !text.contains("Turns ChatGPT Web") && !squash(&text).contains("成為程式開發代理")
+            );
+            assert!(
+                rows[1].starts_with('│') && !rows[2].starts_with('└'),
+                "{case}"
+            );
+            for choice in ["[1]", "[2]", "[3]"] {
+                assert!(squash(&text).contains(choice), "{case}: {text}");
+            }
+            // Footer on the last inner row: full shortcuts on the left, the
+            // version flush right, both with the 2-cell inset.
+            let footer = rows[usize::from(height) - 2];
+            assert!(footer.starts_with("│  ["), "{case}: {footer:?}");
+            assert!(squash(footer).contains(&squash(hints)), "{case}: {footer}");
+            assert!(
+                footer.ends_with(&format!("{version}  │")),
+                "{case}: {footer:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn launcher_footer_degrades_from_full_to_compact_to_keys() {
+    let render = |language: UiLanguage, width: u16| {
+        let text = draw_launcher_text(language, width, 12);
+        let rows: Vec<&str> = text.lines().collect();
+        rows[rows.len() - 2].to_string()
+    };
+    let full = render(UiLanguage::English, 60);
+    assert!(
+        full.contains("[s] Settings   [l] Language: English   [q] Quit"),
+        "{full}"
+    );
+    assert!(!full.contains("CatDesk v"), "{full}");
+    let plain = render(UiLanguage::English, 46);
+    assert!(
+        plain.contains("[s] Settings   [l] Language   [q] Quit"),
+        "{plain}"
+    );
+    let compact = render(UiLanguage::English, 40);
+    assert!(
+        compact.contains("[s] Settings [l] Language [q] Quit"),
+        "{compact}"
+    );
+    let keys = render(UiLanguage::English, 20);
+    assert!(
+        keys.contains("[s] [l] [q]") && !keys.contains("Settings"),
+        "{keys}"
+    );
+    let zh_compact = render(UiLanguage::TraditionalChinese, 34);
+    assert!(
+        zh_compact
+            .replace(' ', "")
+            .contains("[s]設定[l]語言[q]離開"),
+        "{zh_compact}"
+    );
+    // Degenerate sizes must not panic.
+    for (width, height) in [(1, 1), (2, 2), (3, 3), (10, 3), (30, 1), (80, 2)] {
+        for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+            let _ = draw_launcher_text(language, width, height);
+        }
+    }
+}
+
+#[test]
+fn dashboard_keeps_perf_and_host_visible_when_status_rows_overflow() {
+    // Priority order when the mandatory rows exceed the status panel: blank
+    // separators and the flow row go first, then the Browsers row folds into
+    // a compact dot + name on the SYSTEM row, then the USAGE tail is cut.
+    // SYSTEM, ACTIVITY, the 504 streak and PERF/HOST are never dropped.
+    use crate::state::Mode;
+
+    for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+        for (width, height) in [(80, 28), (80, 24), (120, 40)] {
+            for (expanded, streak) in [(false, false), (true, false), (false, true), (true, true)] {
+                let case =
+                    format!("{language:?} {width}x{height} expanded={expanded} streak={streak}");
+                let (mut app, workspace) = browser_test_app("status-overflow");
+                app.ui_language = language;
+                app.usage_history_visible = expanded;
+                app.mode = Mode::Browser;
+                app.devtools_running = true;
+                app.detected_browsers = vec![
+                    detected_browser("Chrome", true, true, Some("127.0.0.1:9222")),
+                    detected_browser("Brave", true, false, None),
+                ];
+                app.selected_browser = Some(app.detected_browsers[0].clone());
+                if streak {
+                    for _ in 0..4 {
+                        app.apply_server_ui_event(
+                            crate::state::ServerUiEvent::RecordToolCallOutcome {
+                                tool: "run_command".to_string(),
+                                gateway_timeout_reason: Some("deadline_timeout@execution"),
+                            },
+                        );
+                    }
+                }
+                let (terminal, text) = draw_dashboard_text(&app, width, height);
+                let squashed = squash(&text);
+                for label in [
+                    language.text("SYSTEM", "系統"),
+                    language.text("ACTIVITY", "活動"),
+                    language.text("PERF", "效能"),
+                    language.text("HOST", "主機"),
+                ] {
+                    assert!(
+                        squashed.contains(&squash(label)),
+                        "{case}: missing {label}\n{text}"
+                    );
+                }
+                if streak {
+                    assert!(squashed.contains("504×4"), "{case}\n{text}");
+                }
+                // The browser state stays visible, as its own row or folded
+                // onto the SYSTEM row, with the running colour.
+                let system = row_with(&text, language.text("SYSTEM", "系統"));
+                let browsers_row = text
+                    .lines()
+                    .find(|line| is_browsers_row(line, language.text("Browsers", "瀏覽器")));
+                assert!(
+                    browsers_row.is_some() || system.contains('●'),
+                    "{case}\n{text}"
+                );
+                assert_eq!(
+                    cell_color_at_row(&terminal, &text, system_or_browsers(&text, language), "●"),
+                    ratatui::style::Color::Rgb(115, 165, 135),
+                    "{case}"
+                );
+                let _ = std::fs::remove_dir_all(workspace);
+            }
+        }
+    }
+}
+
+fn system_or_browsers(text: &str, language: UiLanguage) -> usize {
+    let label = language.text("Browsers", "瀏覽器");
+    text.lines()
+        .position(|line| is_browsers_row(line, label))
+        .or_else(|| {
+            text.lines()
+                .position(|line| squash(line).contains(&squash(language.text("SYSTEM", "系統"))))
+        })
+        .expect("system or browsers row")
+}
+
+fn cell_color_at_row(
+    terminal: &Terminal<TestBackend>,
+    _text: &str,
+    row_index: usize,
+    symbol: &str,
+) -> ratatui::style::Color {
+    let buffer = terminal.backend().buffer();
+    let column = (0..buffer.area.width)
+        .find(|column| buffer[(*column, row_index as u16)].symbol() == symbol)
+        .unwrap_or_else(|| panic!("no {symbol} on row {row_index}"));
+    buffer[(column, row_index as u16)].fg
+}
+
+#[test]
+fn browsers_line_reports_the_exact_hidden_browser_count_at_boundary_widths() {
+    use crate::tui::dashboard::status_browsers_line;
+    let palette = crate::palette::TUI_PALETTE;
+    let (mut app, workspace) = browser_test_app("browsers-hidden");
+    app.detected_browsers = vec![
+        detected_browser("Chrome", true, true, Some("127.0.0.1:9222")),
+        detected_browser("Brave", true, false, None),
+        detected_browser("Safari", false, false, None),
+        detected_browser("Vivaldi", true, false, None),
+    ];
+    app.selected_browser = Some(app.detected_browsers[0].clone());
+    let text = |width: usize| {
+        status_browsers_line(&app, &palette, width, ratatui::style::Style::default())
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    };
+    // (width, names still shown, hidden count shown as " +N" or none)
+    let cases: [(usize, &[&str], Option<usize>); 6] = [
+        (65, &["Brave", "Safari", "Vivaldi"], None),
+        (60, &["Brave", "Safari", "Vivaldi"], None),
+        (59, &["Brave", "Safari"], Some(1)),
+        (50, &["Brave"], Some(2)),
+        (44, &[], Some(3)),
+        (38, &[], None),
+    ];
+    for (width, shown, hidden) in cases {
+        let line = text(width);
+        assert!(terminal_cell_width(&line) <= width, "{width}: {line}");
+        for name in ["Brave", "Safari", "Vivaldi"] {
+            assert_eq!(
+                line.contains(name),
+                shown.contains(&name),
+                "{width}: {line}"
+            );
+        }
+        match hidden {
+            Some(count) => assert!(line.ends_with(&format!(" +{count}")), "{width}: {line}"),
+            None => assert!(!line.contains(" +"), "{width}: {line}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(workspace);
+}
+
+#[test]
+fn dashboard_chats_row_shows_the_connected_chat_count() {
+    for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+        let (mut app, workspace) = browser_test_app("chats-count");
+        app.ui_language = language;
+        for flow in ["session:a", "session:b"] {
+            app.record_flow(
+                flow,
+                &["tools/call:search › status".to_string()],
+                crate::state::FlowDirection::Forward,
+            );
+        }
+        assert_eq!(app.connected_chat_count(), 2);
+        let (_, text) = draw_dashboard_text(&app, 180, 44);
+        let activity = squash(row_with(&text, language.text("ACTIVITY", "活動")));
+        assert!(
+            activity.contains(&format!("{}2", squash(language.text("CHATS", "聊天")))),
+            "{activity}"
+        );
+        let _ = std::fs::remove_dir_all(workspace);
+    }
 }
