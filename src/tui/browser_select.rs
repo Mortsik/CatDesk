@@ -5,8 +5,8 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 
 use crate::UI_POLL_INTERVAL;
 use crate::browser;
+use crate::palette::TUI_PALETTE;
 use crate::state::{SharedState, UiLanguage};
-use crate::theme;
 use crate::tui::chrome::draw_tui_header;
 
 pub(crate) async fn mode_is_browser_enabled(state: SharedState) -> bool {
@@ -82,10 +82,7 @@ pub(crate) async fn run_browser_select(
             selected_supported_idx = 0;
         }
 
-        let (current_theme, current_ui_language) = {
-            let app = state.lock().await;
-            (app.current_theme(), app.ui_language)
-        };
+        let current_ui_language = state.lock().await.ui_language;
         if redraw {
             terminal.draw(|f| {
                 draw_browser_select(
@@ -93,7 +90,6 @@ pub(crate) async fn run_browser_select(
                     &browsers,
                     &supported_indices,
                     selected_supported_idx,
-                    current_theme,
                     current_ui_language,
                 )
             })?;
@@ -192,10 +188,9 @@ pub(crate) fn draw_browser_select(
     browsers: &[browser::DetectedBrowser],
     supported_indices: &[usize],
     selected_supported_idx: usize,
-    theme: &theme::ThemeDef,
     ui_language: UiLanguage,
 ) {
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)

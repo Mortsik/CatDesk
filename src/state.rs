@@ -19,7 +19,6 @@ use crate::usage_persistence::UsagePersistence;
 pub(crate) const UI_EVENT_CAPACITY: usize = 2048;
 static APP_CONFIG_IO_LOCK: StdMutex<()> = StdMutex::new(());
 use crate::mascot::{self, MascotPack};
-use crate::theme;
 
 /// Log entry displayed in the TUI.
 #[derive(Clone)]
@@ -391,7 +390,6 @@ pub struct AppConfig {
     /// Missing in older configs means enabled: confinement stays the default.
     #[serde(default = "default_sandbox_enabled")]
     pub sandbox_enabled: bool,
-    pub theme: String,
     pub mode: Mode,
     pub tool_mode: ToolMode,
     #[serde(default)]
@@ -429,7 +427,6 @@ impl Default for AppConfig {
             set_catdesk_as_co_author: false,
             handoff_enabled: false,
             sandbox_enabled: true,
-            theme: theme::DEFAULT_THEME_ID.to_string(),
             mode: Mode::Both,
             tool_mode: ToolMode::MultiTools,
             usage_by_model: BTreeMap::new(),
@@ -730,7 +727,6 @@ impl ToolMode {
 
 /// Shared application state across server, ngrok, and TUI.
 pub struct AppState {
-    pub theme: String,
     pub mode: Mode,
     pub tool_mode: ToolMode,
     pub show_detail_mode: ShowDetailMode,
@@ -1162,7 +1158,6 @@ impl AppState {
         };
 
         Ok(Self {
-            theme: config.theme,
             mode: config.mode,
             tool_mode: config.tool_mode,
             show_detail_mode: config.show_detail_mode,
@@ -1214,10 +1209,6 @@ impl AppState {
         })
     }
 
-    pub fn current_theme(&self) -> &'static theme::ThemeDef {
-        theme::resolve(&self.theme)
-    }
-
     pub fn mcp_path(&self) -> String {
         format!("/{}/mcp", self.mcp_slug)
     }
@@ -1254,7 +1245,6 @@ impl AppState {
         config.handoff_enabled = self.handoff_enabled;
         // sandboxEnabled is deliberately not copied from memory: the copy on
         // disk is what commands use, and only save_sandbox_enabled writes it.
-        config.theme = self.theme.clone();
         config.mode = self.mode;
         config.tool_mode = self.tool_mode;
         config.show_detail_mode = self.show_detail_mode;
@@ -1987,6 +1977,10 @@ mod tests {
         let workspace = std::env::temp_dir().join(format!("catdesk-config-load-{unique}"));
         std::fs::create_dir_all(&workspace).expect("create temp workspace");
         let config_path = workspace.join(APP_CONFIG_FILE_NAME);
+        assert!(
+            LEGACY_CONFIG_FIXTURE.contains("theme = \"retired\""),
+            "the fixture keeps a retired theme key"
+        );
         std::fs::write(&config_path, LEGACY_CONFIG_FIXTURE).expect("write legacy config fixture");
 
         let app = AppState::from_config_path(
@@ -1996,7 +1990,6 @@ mod tests {
         )
         .expect("load app state");
 
-        assert_eq!(app.theme, "neon");
         assert!(matches!(app.mode, Mode::Browser));
         assert!(matches!(app.tool_mode, ToolMode::MultiTools));
         assert!(matches!(app.show_detail_mode, ShowDetailMode::Collapsed));
@@ -2019,6 +2012,11 @@ mod tests {
 
         let migrated = std::fs::read_to_string(&config_path).expect("read migrated config");
         assert!(!migrated.contains("[usageTotals]"));
+        let migrated_config: toml::Value = toml::from_str(&migrated).unwrap();
+        assert!(
+            migrated_config.get("theme").is_none(),
+            "the retired theme key is dropped on the next save"
+        );
         assert!(migrated.contains("[usageByModel.\"through-gpt-5.6\"]"));
         assert!(migrated.contains("toolInputTokens = 120"));
         assert!(migrated.contains("toolOutputTokens = 34"));
@@ -2039,8 +2037,7 @@ mod tests {
         let config_path = workspace.join(APP_CONFIG_FILE_NAME);
         std::fs::write(
             &config_path,
-            r#"theme = "neon"
-mode = "both"
+            r#"mode = "both"
 toolMode = "multiTools"
 
 [usageTotals]
@@ -2178,7 +2175,6 @@ toolCallCount = 1
             config_path.clone(),
         )
         .expect("create app state");
-        app.theme = "neon".into();
         app.mode = Mode::Computer;
         app.tool_mode = ToolMode::ReadOnly;
         app.handoff_enabled = true;
@@ -2190,7 +2186,6 @@ toolCallCount = 1
         app.persist_state().expect("persist state");
 
         let saved = AppConfig::load_from_path(&config_path).expect("load config file");
-        assert_eq!(saved.theme, "neon");
         assert!(matches!(saved.mode, Mode::Computer));
         assert!(matches!(saved.tool_mode, ToolMode::ReadOnly));
         assert!(saved.handoff_enabled);
@@ -2236,10 +2231,10 @@ toolCallCount = 1
         for enabled in [false, true, false] {
             update_app_config_at_path(&config_path, |config| config.sandbox_enabled = enabled)
                 .expect("change sandbox on disk");
-            app.theme = if enabled {
-                "neon".into()
+            app.ui_language = if enabled {
+                UiLanguage::TraditionalChinese
             } else {
-                "concise".into()
+                UiLanguage::English
             };
             app.persist_state().expect("persist unrelated state");
             assert_eq!(sandbox_enabled_at(&config_path), enabled);
@@ -2250,7 +2245,8 @@ toolCallCount = 1
         let saved = AppConfig::load_from_path(&config_path).expect("load config");
         assert!(saved.sandbox_enabled);
         assert_eq!(
-            saved.theme, "concise",
+            saved.ui_language,
+            UiLanguage::English,
             "other keys stay as they were on disk"
         );
 
@@ -2409,7 +2405,6 @@ toolCallCount = 1
         std::fs::write(
             &config_path,
             r#"
-theme = "concise"
 mode = "both"
 toolMode = "multiTools"
 partnerBinagotchySeed = "00000000000000ff"

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::CHATGPT_CONNECTOR_SETTINGS_URL;
 use crate::mascot::{TUI_MASCOT_BLOCK_HEIGHT, TUI_MASCOT_BLOCK_WIDTH, render_tui_lines};
+use crate::palette::TUI_PALETTE;
 use crate::perf_metrics;
 use crate::state::{AppState, FlowLane};
 use crate::tui::chrome::{draw_tui_header, render_toast};
@@ -52,7 +53,7 @@ pub(crate) fn draw_ui(
     mcp_url_reveal_remaining: Option<Duration>,
     log_secret_revealed_until: &HashMap<u64, Instant>,
 ) {
-    let palette = app.current_theme().palette;
+    let palette = TUI_PALETTE;
     let ui_language = app.ui_language;
     let area = f.area();
     let now_millis = SystemTime::now()

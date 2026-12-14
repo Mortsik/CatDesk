@@ -3246,9 +3246,8 @@ fn handoff_setting_defaults_off_and_fails_closed() {
     assert!(!handoff_enabled_from(Err(std::io::Error::other(
         "unreadable config"
     ))));
-    let legacy: AppConfig =
-        toml::from_str("theme = \"neon\"\nmode = \"both\"\ntoolMode = \"multiTools\"\n")
-            .expect("parse config without handoff_enabled");
+    let legacy: AppConfig = toml::from_str("mode = \"both\"\ntoolMode = \"multiTools\"\n")
+        .expect("parse config without handoff_enabled");
     assert!(!legacy.handoff_enabled);
 }
 
@@ -3263,9 +3262,8 @@ fn sandbox_setting_defaults_on_and_fails_closed() {
     assert!(sandbox_enabled_from(Err(std::io::Error::other(
         "unreadable config"
     ))));
-    let legacy: AppConfig =
-        toml::from_str("theme = \"neon\"\nmode = \"both\"\ntoolMode = \"multiTools\"\n")
-            .expect("parse config without sandboxEnabled");
+    let legacy: AppConfig = toml::from_str("mode = \"both\"\ntoolMode = \"multiTools\"\n")
+        .expect("parse config without sandboxEnabled");
     assert!(legacy.sandbox_enabled);
 }
 

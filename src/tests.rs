@@ -82,11 +82,9 @@ fn session_duration_format_is_compact() {
 
 #[test]
 fn mode_select_renders_english_and_traditional_chinese() {
-    let theme = super::theme::all()[0];
-
     let mut english = Terminal::new(TestBackend::new(100, 24)).expect("create terminal");
     english
-        .draw(|frame| draw_mode_select(frame, &theme, ToolMode::MultiTools, UiLanguage::English))
+        .draw(|frame| draw_mode_select(frame, ToolMode::MultiTools, UiLanguage::English))
         .expect("draw english mode selection");
     let english_text = terminal_buffer_text(&english);
     assert!(english_text.contains("Select mode"));
@@ -95,14 +93,7 @@ fn mode_select_renders_english_and_traditional_chinese() {
 
     let mut chinese = Terminal::new(TestBackend::new(100, 24)).expect("create terminal");
     chinese
-        .draw(|frame| {
-            draw_mode_select(
-                frame,
-                &theme,
-                ToolMode::MultiTools,
-                UiLanguage::TraditionalChinese,
-            )
-        })
+        .draw(|frame| draw_mode_select(frame, ToolMode::MultiTools, UiLanguage::TraditionalChinese))
         .expect("draw traditional chinese mode selection");
     let chinese_text = terminal_buffer_text(&chinese);
     let chinese_compact = chinese_text.replace(' ', "");
@@ -110,48 +101,60 @@ fn mode_select_renders_english_and_traditional_chinese() {
     assert!(chinese_compact.contains("控制電腦"));
     assert!(chinese_compact.contains("控制瀏覽器"));
     assert!(chinese_compact.contains("語言：繁體中文"));
-    assert!(chinese_compact.contains("主題簡潔"));
+    assert!(!chinese_compact.contains("主題"));
     assert!(chinese_compact.contains("工具模式多工具"));
     assert!(chinese_compact.contains("離開"));
 }
 
 #[test]
-fn settings_renders_traditional_chinese_theme_names_and_descriptions() {
-    let theme = super::theme::all()[0];
-    let mut terminal = Terminal::new(TestBackend::new(140, 50)).expect("create terminal");
-    terminal
-        .draw(|frame| {
-            draw_settings(
-                frame,
-                &theme,
-                ToolMode::MultiTools,
-                crate::state::ShowDetailMode::Expanded,
-                WidgetCornerStyle::Rounded,
-                UiLanguage::TraditionalChinese,
-                false,
-                true,
-                false,
-                "test-slug",
-                None,
-                &UsageTotals::default(),
-                0,
-                false,
-                false,
-            )
-        })
-        .expect("draw traditional chinese settings");
-
-    let text = terminal_buffer_text(&terminal).replace(' ', "");
-    for expected in [
-        "選擇主題",
-        "簡潔",
-        "黑／灰／白的極簡介面，減少色彩使用。",
-        "霓虹",
-        "賽博龐克粉紅點綴與霓虹高亮。",
+fn settings_has_no_theme_selection_and_starts_with_tool_modes() {
+    for (language, retired, tool_heading, billing_title) in [
+        (
+            UiLanguage::English,
+            "theme",
+            "Choose a tool mode",
+            "Tool Mode & Billing",
+        ),
+        (
+            UiLanguage::TraditionalChinese,
+            "主題",
+            "選擇工具模式",
+            "工具模式與計費",
+        ),
     ] {
+        let mut terminal = Terminal::new(TestBackend::new(140, 50)).expect("create terminal");
+        terminal
+            .draw(|frame| {
+                draw_settings(
+                    frame,
+                    ToolMode::MultiTools,
+                    crate::state::ShowDetailMode::Expanded,
+                    WidgetCornerStyle::Rounded,
+                    language,
+                    false,
+                    true,
+                    false,
+                    "test-slug",
+                    None,
+                    &UsageTotals::default(),
+                    0,
+                    false,
+                    false,
+                )
+            })
+            .expect("draw settings");
+
+        let raw = terminal_buffer_text(&terminal);
+        let text = raw.replace(' ', "");
         assert!(
-            text.contains(expected),
-            "missing translated theme text: {expected}"
+            !raw.to_lowercase().contains(retired),
+            "settings still mention themes: {raw}"
+        );
+        assert!(text.contains(&tool_heading.replace(' ', "")), "{raw}");
+        assert!(text.contains(&billing_title.replace(' ', "")), "{raw}");
+        assert!(
+            text.contains(">[1]"),
+            "the first row is the first tool mode, numbered 1: {raw}"
         );
     }
 }
@@ -1328,7 +1331,6 @@ fn traditional_chinese_runtime_logs_translate_operator_facing_messages() {
     let zh = UiLanguage::TraditionalChinese;
     for (english, expected) in [
         ("Mode: Both", "模式：兩者"),
-        ("Theme changed to neon", "主題已切換為 霓虹"),
         ("Tool mode: read-only", "工具模式：唯讀"),
         ("Widget detail mode: Expanded", "Widget 詳細模式：展開"),
         (
@@ -1424,13 +1426,10 @@ fn exported_logs_are_plain_text_and_mask_secrets() {
 fn connector_refresh_notice_explains_remove_and_readd_flow() {
     let backend = TestBackend::new(100, 24);
     let mut terminal = Terminal::new(backend).expect("create test terminal");
-    let theme = super::theme::all()[0];
-
     terminal
         .draw(|frame| {
             draw_chatgpt_connector_refresh_notice(
                 frame,
-                &theme,
                 UiLanguage::English,
                 Some("https://example.ngrok.app/secret/mcp"),
                 None,
@@ -1470,13 +1469,10 @@ fn connector_refresh_notice_explains_remove_and_readd_flow() {
 #[test]
 fn connector_refresh_notice_renders_traditional_chinese() {
     let mut terminal = Terminal::new(TestBackend::new(120, 28)).expect("create terminal");
-    let theme = super::theme::all()[0];
-
     terminal
         .draw(|frame| {
             draw_chatgpt_connector_refresh_notice(
                 frame,
-                &theme,
                 UiLanguage::TraditionalChinese,
                 Some("https://example.ngrok.app/secret/mcp"),
                 None,
@@ -1511,14 +1507,12 @@ fn connector_refresh_notice_renders_traditional_chinese() {
 fn connector_refresh_notice_reveals_mcp_url_with_same_security_ui() {
     let backend = TestBackend::new(100, 24);
     let mut terminal = Terminal::new(backend).expect("create test terminal");
-    let theme = super::theme::all()[0];
     let url = "https://example.ngrok.app/secret/mcp";
 
     terminal
         .draw(|frame| {
             draw_chatgpt_connector_refresh_notice(
                 frame,
-                &theme,
                 UiLanguage::English,
                 Some(url),
                 Some(std::time::Duration::from_secs(10)),
@@ -1543,7 +1537,7 @@ fn connector_refresh_notice_reveals_mcp_url_with_same_security_ui() {
 
 #[test]
 fn bootstrap_phase_lines_follow_widget_detail_mode() {
-    let palette = super::theme::all()[0].palette;
+    let palette = crate::palette::TUI_PALETTE;
     let status_style = ratatui::style::Style::default();
 
     let disabled = flow_phase_lines(
@@ -1578,7 +1572,7 @@ fn bootstrap_phase_lines_follow_widget_detail_mode() {
 
 #[test]
 fn bootstrap_phase_lines_render_traditional_chinese() {
-    let palette = super::theme::all()[0].palette;
+    let palette = crate::palette::TUI_PALETTE;
     let lines = flow_phase_lines(
         None,
         crate::state::ShowDetailMode::Expanded,
@@ -1601,7 +1595,7 @@ fn bootstrap_phase_lines_render_traditional_chinese() {
 fn tui_header_places_package_version_at_top_right() {
     let backend = TestBackend::new(60, 3);
     let mut terminal = Terminal::new(backend).expect("create test terminal");
-    let palette = super::theme::all()[0].palette;
+    let palette = crate::palette::TUI_PALETTE;
 
     terminal
         .draw(|frame| draw_tui_header(frame, frame.area(), &palette, "CatDesk"))
@@ -1619,14 +1613,12 @@ fn tui_header_places_package_version_at_top_right() {
 
 #[test]
 fn settings_sandbox_row_shows_state_and_disable_warning() {
-    let theme = super::theme::all()[0];
     let render = |sandbox_enabled: bool, confirm_disable_sandbox: bool| {
         let mut terminal = Terminal::new(TestBackend::new(200, 80)).expect("create terminal");
         terminal
             .draw(|frame| {
                 draw_settings(
                     frame,
-                    &theme,
                     ToolMode::MultiTools,
                     crate::state::ShowDetailMode::Expanded,
                     WidgetCornerStyle::Rounded,

@@ -166,8 +166,6 @@ fn localize_runtime_value(value: &str) -> String {
         "enabled" => "已啟用".into(),
         "disabled" => "已停用".into(),
         "not active" => "未啟用".into(),
-        "concise" => "簡潔".into(),
-        "neon" => "霓虹".into(),
         _ => value
             .replace("launch new browser instance", "啟動新的瀏覽器執行個體")
             .replace("Chromium (supported)", "Chromium（支援）")
@@ -233,7 +231,6 @@ pub(crate) fn localize_log_message(message: &str, ui_language: UiLanguage) -> St
                 ),
                 ("UI language: ", "介面語言：", true),
                 ("Mode: ", "模式：", true),
-                ("Theme changed to ", "主題已切換為 ", true),
                 ("Tool mode: ", "工具模式：", true),
                 ("Widget detail mode: ", "Widget 詳細模式：", true),
                 (

@@ -3,11 +3,11 @@ use ratatui::text::{Line, Span};
 use std::time::SystemTime;
 
 use crate::REMOTE_CONNECT_UI_GRACE_MS;
+use crate::palette::Palette;
 use crate::state::{
     AppState, FLOW_ANIM_CELLS, FlowAnimKind, FlowAnimSegment, FlowDirection, FlowLane,
     ShowDetailMode, UiLanguage, flow_anim_lit_count,
 };
-use crate::theme;
 use crate::tui::text::{format_token_compact, format_usd_compact, terminal_cell_width, trim_line};
 use crate::usage_pricing;
 
@@ -71,7 +71,7 @@ pub(crate) fn debug_lane(
 pub(crate) fn flow_lane_spans(
     active: bool,
     flow: Option<&FlowLane>,
-    palette: &theme::Palette,
+    palette: &Palette,
     now_millis: u128,
 ) -> Vec<Span<'static>> {
     const CELLS: usize = FLOW_ROW_CELLS;
@@ -118,7 +118,7 @@ pub(crate) fn flow_call_offset(text: &str, left_label: &str) -> String {
 pub(crate) fn flow_turn_usage_spans(
     flow: &FlowLane,
     ui_language: UiLanguage,
-    palette: &theme::Palette,
+    palette: &Palette,
 ) -> Vec<Span<'static>> {
     let label_style = Style::default().fg(palette.muted_fg);
     let value_style = Style::default()
@@ -321,7 +321,7 @@ pub(crate) fn flow_phase_status_label(phase: &FlowPhaseView) -> Option<String> {
 pub(crate) fn flow_phase_lines(
     flow: Option<&FlowLane>,
     mode: ShowDetailMode,
-    palette: &theme::Palette,
+    palette: &Palette,
     status_style: Style,
     ui_language: UiLanguage,
     now_millis: u128,
@@ -464,7 +464,7 @@ pub(crate) fn should_show_connect_guide(app: &AppState, now_millis: u128) -> boo
 pub(crate) fn flow_bootstrap_status_lines(
     app: &AppState,
     flow: &FlowLane,
-    palette: &theme::Palette,
+    palette: &Palette,
     now_millis: u128,
 ) -> Vec<Line<'static>> {
     let action_label = latest_flow_action(flow);

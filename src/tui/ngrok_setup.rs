@@ -6,11 +6,11 @@ use std::time::Instant;
 use crate::NGROK_SETUP_URL;
 use crate::UI_POLL_INTERVAL;
 use crate::normalize_ngrok_authtoken_input;
+use crate::palette::TUI_PALETTE;
 use crate::state::{
     SharedState, UiLanguage, app_config_path, load_ngrok_authtoken, load_ngrok_domain,
     save_ngrok_authtoken, save_ngrok_domain,
 };
-use crate::theme;
 use crate::tui::browser_select::draw_browser_select;
 use crate::tui::browser_select::selected_supported_browser_idx;
 use crate::tui::chrome::{centered_rect, draw_mode_select, rect_contains, render_toast};
@@ -38,17 +38,9 @@ pub(crate) async fn run_ngrok_auth_setup(
             }
         }
 
-        let (
-            current_theme,
-            current_tool_mode,
-            current_ui_language,
-            current_mode,
-            browsers,
-            selected_browser,
-        ) = {
+        let (current_tool_mode, current_ui_language, current_mode, browsers, selected_browser) = {
             let app = state.lock().await;
             (
-                app.current_theme(),
                 app.tool_mode,
                 app.ui_language,
                 app.mode,
@@ -96,15 +88,13 @@ pub(crate) async fn run_ngrok_auth_setup(
                     &browsers,
                     &supported_indices,
                     selected_supported_idx,
-                    current_theme,
                     current_ui_language,
                 );
             } else {
-                draw_mode_select(f, current_theme, current_tool_mode, current_ui_language);
+                draw_mode_select(f, current_tool_mode, current_ui_language);
             }
             draw_ngrok_auth_setup(
                 f,
-                current_theme,
                 current_ui_language,
                 anchor_area,
                 &config_path_text,
@@ -112,7 +102,7 @@ pub(crate) async fn run_ngrok_auth_setup(
                 error_message.as_deref(),
             );
             if let Some((message, pos)) = toast_ref {
-                render_toast(f, current_theme.palette, message, pos);
+                render_toast(f, TUI_PALETTE, message, pos);
             }
         })?;
 
@@ -218,17 +208,9 @@ pub(crate) async fn run_ngrok_domain_setup(
     let mut error_message: Option<String> = None;
 
     loop {
-        let (
-            current_theme,
-            current_tool_mode,
-            current_ui_language,
-            current_mode,
-            browsers,
-            selected_browser,
-        ) = {
+        let (current_tool_mode, current_ui_language, current_mode, browsers, selected_browser) = {
             let app = state.lock().await;
             (
-                app.current_theme(),
                 app.tool_mode,
                 app.ui_language,
                 app.mode,
@@ -270,15 +252,13 @@ pub(crate) async fn run_ngrok_domain_setup(
                     &browsers,
                     &supported_indices,
                     selected_supported_idx,
-                    current_theme,
                     current_ui_language,
                 );
             } else {
-                draw_mode_select(f, current_theme, current_tool_mode, current_ui_language);
+                draw_mode_select(f, current_tool_mode, current_ui_language);
             }
             draw_ngrok_domain_setup(
                 f,
-                current_theme,
                 current_ui_language,
                 anchor_area,
                 &input,
@@ -377,13 +357,12 @@ pub(crate) fn normalize_ngrok_domain_input(text: &str) -> String {
 
 pub(crate) fn draw_ngrok_domain_setup(
     f: &mut Frame,
-    theme: &theme::ThemeDef,
     ui_language: UiLanguage,
     anchor_area: Rect,
     domain_value: &str,
     error_message: Option<&str>,
 ) {
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let modal_bg = Color::Rgb(34, 38, 47);
     let modal_fg = Color::Rgb(232, 236, 242);
 
@@ -523,14 +502,13 @@ pub(crate) fn ngrok_auth_setup_copy_area(anchor_area: Rect) -> Rect {
 
 pub(crate) fn draw_ngrok_auth_setup(
     f: &mut Frame,
-    theme: &theme::ThemeDef,
     ui_language: UiLanguage,
     anchor_area: Rect,
     _config_path: &str,
     masked_value: &str,
     error_message: Option<&str>,
 ) {
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let modal_bg = Color::Rgb(34, 38, 47);
     let modal_fg = Color::Rgb(232, 236, 242);
 

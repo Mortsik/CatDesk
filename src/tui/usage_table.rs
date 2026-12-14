@@ -7,10 +7,10 @@
 use ratatui::prelude::*;
 use std::time::Duration;
 
+use crate::palette::Palette;
 use crate::state::{
     AppState, LIVE_USAGE_WINDOW_MS, UiLanguage, UsageTotals, local_now, local_usage_day_key,
 };
-use crate::theme::Palette;
 use crate::tui::text::{
     format_average_usage_cost_usd, format_cost_estimate_usd, format_session_duration,
     format_token_compact, format_usd_short, pad_right_to_cell_width, session_cost_rates,

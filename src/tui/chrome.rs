@@ -2,11 +2,11 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::build_info;
+use crate::palette::{Palette, TUI_PALETTE};
 use crate::state::{ToolMode, UiLanguage};
-use crate::theme;
 use crate::tui::text::terminal_cell_width;
 
-pub(crate) fn draw_tui_header(f: &mut Frame, area: Rect, palette: &theme::Palette, title: &str) {
+pub(crate) fn draw_tui_header(f: &mut Frame, area: Rect, palette: &Palette, title: &str) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(palette.border_type)
@@ -38,13 +38,8 @@ pub(crate) fn draw_tui_header(f: &mut Frame, area: Rect, palette: &theme::Palett
     );
 }
 
-pub(crate) fn draw_mode_select(
-    f: &mut Frame,
-    theme: &theme::ThemeDef,
-    tool_mode: ToolMode,
-    ui_language: UiLanguage,
-) {
-    let palette = theme.palette;
+pub(crate) fn draw_mode_select(f: &mut Frame, tool_mode: ToolMode, ui_language: UiLanguage) {
+    let palette = TUI_PALETTE;
     let area = f.area();
     let zh = ui_language.is_traditional_chinese();
 
@@ -69,13 +64,9 @@ pub(crate) fn draw_mode_select(
     );
 
     let settings_detail = if zh {
-        format!(
-            " (主題 {}, 工具模式 {})",
-            theme.label_for(true),
-            tool_mode.label_for(ui_language)
-        )
+        format!(" (工具模式 {})", tool_mode.label_for(ui_language))
     } else {
-        format!(" (theme {}, tool mode {})", theme.label, tool_mode.label())
+        format!(" (tool mode {})", tool_mode.label())
     };
     let language_hint = if zh {
         " (切換至 English)"
@@ -204,7 +195,7 @@ pub(crate) fn draw_mode_select(
     f.render_widget(select, chunks[1]);
 }
 
-pub(crate) fn render_toast(f: &mut Frame, palette: theme::Palette, msg: &str, pos: (u16, u16)) {
+pub(crate) fn render_toast(f: &mut Frame, palette: Palette, msg: &str, pos: (u16, u16)) {
     let area = f.area();
     let (col, row) = pos;
     let label = format!(" {msg} ");

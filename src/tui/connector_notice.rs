@@ -9,8 +9,8 @@ use crate::CHATGPT_PLUGIN_SETTINGS_URL;
 use crate::MCP_URL_REVEAL_DURATION;
 use crate::UI_POLL_INTERVAL;
 use crate::drain_server_ui_events;
+use crate::palette::TUI_PALETTE;
 use crate::state::{ServerUiEvent, SharedState, UiLanguage};
-use crate::theme;
 use crate::tui::chrome::{centered_rect, draw_mode_select, rect_contains, render_toast};
 use crate::tui::clipboard::clipboard_copy;
 use crate::tui::logs::MCP_URL_MASK;
@@ -39,14 +39,9 @@ pub(crate) async fn run_chatgpt_connector_refresh_notice(
             }
         }
 
-        let (current_theme, current_tool_mode, current_ui_language, mcp_url) = {
+        let (current_tool_mode, current_ui_language, mcp_url) = {
             let app = state.lock().await;
-            (
-                app.current_theme(),
-                app.tool_mode,
-                app.ui_language,
-                app.public_mcp_url(),
-            )
+            (app.tool_mode, app.ui_language, app.public_mcp_url())
         };
         let reveal_remaining = mcp_url_revealed_until
             .and_then(|deadline| deadline.checked_duration_since(Instant::now()));
@@ -59,17 +54,16 @@ pub(crate) async fn run_chatgpt_connector_refresh_notice(
             .map(|(message, position, _)| (*message, *position));
         let mut mcp_url_click_area = Rect::default();
         terminal.draw(|f| {
-            draw_mode_select(f, current_theme, current_tool_mode, current_ui_language);
+            draw_mode_select(f, current_tool_mode, current_ui_language);
             mcp_url_click_area = chatgpt_connector_refresh_mcp_url_area(f.area());
             draw_chatgpt_connector_refresh_notice(
                 f,
-                current_theme,
                 current_ui_language,
                 mcp_url.as_deref(),
                 reveal_remaining,
             );
             if let Some((message, position)) = toast_ref {
-                render_toast(f, current_theme.palette, message, position);
+                render_toast(f, TUI_PALETTE, message, position);
             }
         })?;
 
@@ -160,12 +154,11 @@ fn chatgpt_connector_refresh_mcp_url_area(frame_area: Rect) -> Rect {
 
 pub(crate) fn draw_chatgpt_connector_refresh_notice(
     f: &mut Frame,
-    theme: &theme::ThemeDef,
     ui_language: UiLanguage,
     mcp_url: Option<&str>,
     mcp_url_reveal_remaining: Option<Duration>,
 ) {
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let modal_bg = Color::Rgb(34, 38, 47);
     let modal_fg = Color::Rgb(232, 236, 242);
     let area = chatgpt_connector_refresh_modal_area(f.area());

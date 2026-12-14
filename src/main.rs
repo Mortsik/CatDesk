@@ -16,6 +16,7 @@ mod macos_terminal;
 mod mascot;
 mod mcp;
 mod ngrok;
+mod palette;
 mod perf_metrics;
 mod process_exit;
 mod process_runner;
@@ -29,7 +30,6 @@ mod server;
 mod session_context;
 mod startup;
 mod state;
-mod theme;
 mod tool_result_metrics;
 mod tui;
 
@@ -47,6 +47,7 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use devtools::DevtoolsBridge;
+use palette::TUI_PALETTE;
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Paragraph},
@@ -270,11 +271,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    let (startup_theme, startup_mascot) = {
-        let app = state.lock().await;
-        (app.current_theme(), app.mascot.clone())
-    };
-    startup::run_startup_intro(&mut terminal, startup_theme, &startup_mascot).await?;
+    let startup_mascot = state.lock().await.mascot.clone();
+    startup::run_startup_intro(&mut terminal, &startup_mascot).await?;
 
     let result = run_app(&mut terminal, state.clone(), session_started_at).await;
 
@@ -329,14 +327,12 @@ async fn run_app(
     // Draw mode selection screen
     let mut redraw = true;
     loop {
-        let (current_theme, current_tool_mode, current_ui_language) = {
+        let (current_tool_mode, current_ui_language) = {
             let app = state.lock().await;
-            (app.current_theme(), app.tool_mode, app.ui_language)
+            (app.tool_mode, app.ui_language)
         };
         if redraw {
-            terminal.draw(|f| {
-                draw_mode_select(f, current_theme, current_tool_mode, current_ui_language)
-            })?;
+            terminal.draw(|f| draw_mode_select(f, current_tool_mode, current_ui_language))?;
             redraw = false;
         }
 
@@ -926,7 +922,7 @@ async fn run_tui(
                     );
 
                     if let Some(((c0, r0), (c1, r1))) = selection.range() {
-                        let palette = app.current_theme().palette;
+                        let palette = TUI_PALETTE;
                         let area = f.area();
                         for row in r0..=r1 {
                             if row >= area.height {

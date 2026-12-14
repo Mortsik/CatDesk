@@ -2,11 +2,11 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
+use crate::palette::TUI_PALETTE;
 use crate::state::{
     AppState, SharedState, ShowDetailMode, ToolMode, UiLanguage, UsageTotals, WidgetCornerStyle,
     load_app_config, save_widget_corner_style,
 };
-use crate::theme;
 
 use crate::UI_POLL_INTERVAL;
 use crate::run_prompt;
@@ -16,7 +16,6 @@ pub(crate) async fn run_settings(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     state: SharedState,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let themes = theme::all();
     let tool_modes = ToolMode::all();
     let show_detail_modes = ShowDetailMode::all();
     let widget_corner_styles = WidgetCornerStyle::all();
@@ -25,18 +24,13 @@ pub(crate) async fn run_settings(
         .unwrap_or_default();
     let mut confirm_reset_token_billing = false;
     let mut confirm_disable_sandbox = false;
-    let mut selected_row = {
-        let app = state.lock().await;
-        themes.iter().position(|t| t.id == app.theme).unwrap_or(0)
-    };
-    let total_rows =
-        themes.len() + tool_modes.len() + show_detail_modes.len() + widget_corner_styles.len() + 6;
+    let mut selected_row = 0;
+    let total_rows = tool_modes.len() + show_detail_modes.len() + widget_corner_styles.len() + 6;
 
     let mut redraw = true;
     let mut drawn_sandbox_enabled: Option<bool> = None;
     loop {
         let (
-            current_theme,
             current_tool_mode,
             current_show_detail_mode,
             current_ui_language,
@@ -49,7 +43,6 @@ pub(crate) async fn run_settings(
         ) = {
             let app = state.lock().await;
             (
-                app.current_theme(),
                 app.tool_mode,
                 app.show_detail_mode,
                 app.ui_language,
@@ -73,7 +66,6 @@ pub(crate) async fn run_settings(
             terminal.draw(|f| {
                 draw_settings(
                     f,
-                    current_theme,
                     current_tool_mode,
                     current_show_detail_mode,
                     current_widget_corner_style,
@@ -116,99 +108,87 @@ pub(crate) async fn run_settings(
                     KeyCode::Enter => {
                         confirm_reset_token_billing = false;
                         let mut app = state.lock().await;
-                        if selected_row < themes.len() {
-                            let picked = themes[selected_row];
-                            if app.theme != picked.id {
-                                app.theme = picked.id.to_string();
-                                app.log("INFO", format!("Theme changed to {}", picked.label));
+                        let tool_mode_start = 0;
+                        let tool_mode_end = tool_mode_start + tool_modes.len();
+                        let detail_mode_start = tool_mode_end;
+                        let detail_mode_end = detail_mode_start + show_detail_modes.len();
+
+                        if selected_row < tool_mode_end {
+                            let picked = tool_modes[selected_row - tool_mode_start];
+                            if app.tool_mode != picked {
+                                app.tool_mode = picked;
+                                app.log("INFO", format!("Tool mode: {}", picked.label()));
+                                app.persist_state_with_log();
+                            }
+                        } else if selected_row < detail_mode_end {
+                            let picked = show_detail_modes[selected_row - detail_mode_start];
+                            if app.show_detail_mode != picked {
+                                app.show_detail_mode = picked;
+                                app.log("INFO", format!("Widget detail mode: {}", picked.label()));
                                 app.persist_state_with_log();
                             }
                         } else {
-                            let tool_mode_start = themes.len();
-                            let tool_mode_end = tool_mode_start + tool_modes.len();
-                            let detail_mode_start = tool_mode_end;
-                            let detail_mode_end = detail_mode_start + show_detail_modes.len();
-
-                            if selected_row < tool_mode_end {
-                                let picked = tool_modes[selected_row - tool_mode_start];
-                                if app.tool_mode != picked {
-                                    app.tool_mode = picked;
-                                    app.log("INFO", format!("Tool mode: {}", picked.label()));
-                                    app.persist_state_with_log();
-                                }
-                            } else if selected_row < detail_mode_end {
-                                let picked = show_detail_modes[selected_row - detail_mode_start];
-                                if app.show_detail_mode != picked {
-                                    app.show_detail_mode = picked;
-                                    app.log(
-                                        "INFO",
-                                        format!("Widget detail mode: {}", picked.label()),
-                                    );
-                                    app.persist_state_with_log();
-                                }
-                            } else {
-                                let corner_start = detail_mode_end;
-                                let corner_end = corner_start + widget_corner_styles.len();
-                                if selected_row < corner_end {
-                                    let picked = widget_corner_styles[selected_row - corner_start];
-                                    if current_widget_corner_style != picked {
-                                        match save_widget_corner_style(picked) {
-                                            Ok(_) => {
-                                                current_widget_corner_style = picked;
-                                                app.log(
-                                                    "INFO",
-                                                    format!(
-                                                        "Widget corner style: {}",
-                                                        picked.label_for(current_ui_language)
-                                                    ),
-                                                );
-                                            }
-                                            Err(error) => {
-                                                app.log(
-                                                    "ERROR",
-                                                    format!(
-                                                        "Failed to save widget corner style: {error}"
-                                                    ),
-                                                );
-                                            }
+                            let corner_start = detail_mode_end;
+                            let corner_end = corner_start + widget_corner_styles.len();
+                            if selected_row < corner_end {
+                                let picked = widget_corner_styles[selected_row - corner_start];
+                                if current_widget_corner_style != picked {
+                                    match save_widget_corner_style(picked) {
+                                        Ok(_) => {
+                                            current_widget_corner_style = picked;
+                                            app.log(
+                                                "INFO",
+                                                format!(
+                                                    "Widget corner style: {}",
+                                                    picked.label_for(current_ui_language)
+                                                ),
+                                            );
+                                        }
+                                        Err(error) => {
+                                            app.log(
+                                                "ERROR",
+                                                format!(
+                                                    "Failed to save widget corner style: {error}"
+                                                ),
+                                            );
                                         }
                                     }
-                                } else if selected_row == corner_end {
-                                    confirm_disable_sandbox =
-                                        press_sandbox_row(&mut app, confirm_disable_sandbox);
-                                } else if selected_row == corner_end + 1 {
-                                    app.set_catdesk_as_co_author = !app.set_catdesk_as_co_author;
-                                    let enabled = app.set_catdesk_as_co_author;
-                                    app.log(
-                                        "INFO",
-                                        format!(
-                                            "Set CatDesk as co-author: {}",
-                                            if enabled { "enabled" } else { "disabled" }
-                                        ),
-                                    );
-                                    app.persist_state_with_log();
-                                } else if selected_row == corner_end + 2 {
-                                    app.handoff_enabled = !app.handoff_enabled;
-                                    let enabled = app.handoff_enabled;
-                                    app.log(
-                                        "INFO",
-                                        format!(
-                                            "Library handoff: {}",
-                                            if enabled { "enabled" } else { "disabled" }
-                                        ),
-                                    );
-                                    app.persist_state_with_log();
-                                } else if selected_row == corner_end + 3 {
-                                    // Keep existing slug, do nothing
-                                } else if selected_row == corner_end + 4 {
-                                    app.regenerate_mcp_slug();
-                                    app.log("INFO", "Generated new random MCP slug".into());
-                                    app.persist_state_with_log();
-                                } else if selected_row == corner_end + 5 {
-                                    let current_domain =
-                                        app.ngrok_domain.clone().unwrap_or_default();
-                                    drop(app);
-                                    if let Some(new_domain) = run_prompt(
+                                }
+                            } else if selected_row == corner_end {
+                                confirm_disable_sandbox =
+                                    press_sandbox_row(&mut app, confirm_disable_sandbox);
+                            } else if selected_row == corner_end + 1 {
+                                app.set_catdesk_as_co_author = !app.set_catdesk_as_co_author;
+                                let enabled = app.set_catdesk_as_co_author;
+                                app.log(
+                                    "INFO",
+                                    format!(
+                                        "Set CatDesk as co-author: {}",
+                                        if enabled { "enabled" } else { "disabled" }
+                                    ),
+                                );
+                                app.persist_state_with_log();
+                            } else if selected_row == corner_end + 2 {
+                                app.handoff_enabled = !app.handoff_enabled;
+                                let enabled = app.handoff_enabled;
+                                app.log(
+                                    "INFO",
+                                    format!(
+                                        "Library handoff: {}",
+                                        if enabled { "enabled" } else { "disabled" }
+                                    ),
+                                );
+                                app.persist_state_with_log();
+                            } else if selected_row == corner_end + 3 {
+                                // Keep existing slug, do nothing
+                            } else if selected_row == corner_end + 4 {
+                                app.regenerate_mcp_slug();
+                                app.log("INFO", "Generated new random MCP slug".into());
+                                app.persist_state_with_log();
+                            } else if selected_row == corner_end + 5 {
+                                let current_domain = app.ngrok_domain.clone().unwrap_or_default();
+                                drop(app);
+                                if let Some(new_domain) = run_prompt(
                                         terminal,
                                         current_ui_language.text(
                                             "Enter ngrok static domain (with/without https://, empty to clear):",
@@ -230,7 +210,6 @@ pub(crate) async fn run_settings(
                                         app.log("INFO", "Updated ngrok static domain".into());
                                         app.persist_state_with_log();
                                     }
-                                }
                             }
                         }
                     }
@@ -315,7 +294,6 @@ fn press_sandbox_row_with(
 
 pub(crate) fn draw_settings(
     f: &mut Frame,
-    current_theme: &theme::ThemeDef,
     current_tool_mode: ToolMode,
     current_show_detail_mode: ShowDetailMode,
     current_widget_corner_style: WidgetCornerStyle,
@@ -330,11 +308,10 @@ pub(crate) fn draw_settings(
     confirm_reset_token_billing: bool,
     confirm_disable_sandbox: bool,
 ) {
-    let themes = theme::all();
     let tool_modes = ToolMode::all();
     let show_detail_modes = ShowDetailMode::all();
     let widget_corner_styles = WidgetCornerStyle::all();
-    let palette = current_theme.palette;
+    let palette = TUI_PALETTE;
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -348,56 +325,7 @@ pub(crate) fn draw_settings(
     draw_tui_header(f, chunks[0], &palette, ui_language.text("Settings", "設定"));
 
     let mut selected_line_idx = 0;
-    let mut lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            ui_language.text("  Choose a theme", "  選擇主題"),
-            Style::default()
-                .fg(palette.title_fg)
-                .add_modifier(Modifier::BOLD),
-        )),
-    ];
-    for (idx, theme) in themes.iter().enumerate() {
-        let selected = idx == selected_row;
-        let marker = if selected { ">" } else { " " };
-        let name_style = if selected {
-            Style::default()
-                .fg(palette.key_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(palette.primary_fg)
-        };
-        lines.push(Line::from(""));
-        if selected {
-            selected_line_idx = lines.len();
-        }
-        let mut spans = vec![Span::styled(
-            format!(
-                " {} [{}] {}",
-                marker,
-                idx + 1,
-                theme.label_for(ui_language.is_traditional_chinese())
-            ),
-            name_style,
-        )];
-        if theme.id == current_theme.id {
-            spans.push(Span::styled(
-                ui_language.text("  [current]", "  [目前]"),
-                Style::default()
-                    .fg(palette.secondary_fg)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        lines.push(Line::from(spans));
-        lines.push(Line::from(vec![Span::styled(
-            format!(
-                "     {}",
-                theme.description_for(ui_language.is_traditional_chinese())
-            ),
-            Style::default().fg(palette.muted_fg),
-        )]));
-    }
-    lines.push(Line::from(""));
+    let mut lines = vec![Line::from("")];
     lines.push(Line::from(vec![Span::styled(
         ui_language.text("  Choose a tool mode", "  選擇工具模式"),
         Style::default()
@@ -405,7 +333,7 @@ pub(crate) fn draw_settings(
             .add_modifier(Modifier::BOLD),
     )]));
     for (idx, tool_mode) in tool_modes.iter().enumerate() {
-        let row_idx = themes.len() + idx;
+        let row_idx = idx;
         let selected = row_idx == selected_row;
         let marker = if selected { ">" } else { " " };
         let name_style = if selected {
@@ -451,7 +379,7 @@ pub(crate) fn draw_settings(
             .add_modifier(Modifier::BOLD),
     )]));
     for (idx, detail_mode) in show_detail_modes.iter().enumerate() {
-        let row_idx = themes.len() + tool_modes.len() + idx;
+        let row_idx = tool_modes.len() + idx;
         let selected = row_idx == selected_row;
         let marker = if selected { ">" } else { " " };
         let name_style = if selected {
@@ -489,7 +417,7 @@ pub(crate) fn draw_settings(
         )]));
     }
 
-    let widget_corner_start = themes.len() + tool_modes.len() + show_detail_modes.len();
+    let widget_corner_start = tool_modes.len() + show_detail_modes.len();
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         ui_language.text("  Choose a widget corner style", "  選擇 Widget 邊角樣式"),
@@ -888,7 +816,7 @@ pub(crate) fn draw_settings(
 
     let body = Paragraph::new(lines).scroll((scroll_y, 0)).block(
         Block::default()
-            .title(ui_language.text(" Theme, Tool Mode & Billing ", " 主題、工具模式與計費 "))
+            .title(ui_language.text(" Tool Mode & Billing ", " 工具模式與計費 "))
             .borders(Borders::ALL)
             .border_type(palette.border_type)
             .border_style(Style::default().fg(palette.border_fg)),
