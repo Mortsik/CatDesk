@@ -6,9 +6,10 @@ use crate::REMOTE_CONNECT_UI_GRACE_MS;
 use crate::palette::Palette;
 use crate::state::{
     AppState, FLOW_ANIM_CELLS, FlowAnimKind, FlowAnimSegment, FlowDirection, FlowLane,
-    ShowDetailMode, UiLanguage, flow_anim_lit_count,
+    ShowDetailMode, UiLanguage, UsageTotals, flow_anim_lit_count,
 };
 use crate::tui::text::{format_token_compact, format_usd_compact, terminal_cell_width, trim_line};
+use crate::usage_pricing::CostEstimate;
 
 pub(crate) const FLOW_ROW_CELLS: usize = FLOW_ANIM_CELLS;
 pub(crate) const FLOW_LANE_LEFT_LABEL: &str = "Your computer ";
@@ -129,6 +130,21 @@ pub(crate) fn flow_turn_usage_spans(
     ui_language: UiLanguage,
     palette: &Palette,
 ) -> Vec<Span<'static>> {
+    turn_usage_spans(
+        flow.turn_usage.as_ref(),
+        flow.turn_cost,
+        ui_language,
+        palette,
+    )
+}
+
+/// Per-turn telemetry (`↓REQ n ↑RES n $cost`), or its placeholder without usage.
+pub(crate) fn turn_usage_spans(
+    usage: Option<&UsageTotals>,
+    turn_cost: Option<CostEstimate>,
+    ui_language: UiLanguage,
+    palette: &Palette,
+) -> Vec<Span<'static>> {
     let label_style = Style::default().fg(palette.muted_fg);
     let value_style = Style::default()
         .fg(palette.secondary_fg)
@@ -139,13 +155,13 @@ pub(crate) fn flow_turn_usage_spans(
     let request_label = ui_language.text("↓REQ", "↓請求");
     let response_label = ui_language.text("↑RES", "↑回應");
 
-    match flow.turn_usage.as_ref() {
+    match usage {
         Some(usage) => {
             let input = format_token_compact(usage.tool_input_tokens);
             let output = format_token_compact(usage.tool_output_tokens);
             // Priced by the session's reported model; a call without a priced model
             // shows `?` instead of a made-up price.
-            let cost = match flow.turn_cost {
+            let cost = match turn_cost {
                 Some(cost) if cost.unpriced_tokens == 0 => format_usd_compact(cost.priced_usd),
                 _ => "?".to_string(),
             };

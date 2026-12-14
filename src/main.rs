@@ -790,16 +790,23 @@ async fn start_services(
         None
     };
 
-    let (mcp_path, command_jobs) = {
+    let (mcp_path, command_jobs, session_contexts) = {
         let app = state.lock().await;
-        (app.mcp_path(), app.command_jobs.clone())
+        (
+            app.mcp_path(),
+            app.command_jobs.clone(),
+            app.session_contexts.clone(),
+        )
     };
-    let router = server::router(
+    // The TUI holds the same store, so it reads sessions' projects and models
+    // from the server's own state instead of being told through events.
+    let router = server::router_with_contexts(
         state.clone(),
         devtools_bridge.clone(),
         command_jobs,
         mcp_path,
         ui_events,
+        session_contexts,
     );
     // Feed the dashboard SYS line; the sampler only ever writes atomics.
     perf_metrics::spawn_system_sampler();

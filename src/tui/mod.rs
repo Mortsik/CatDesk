@@ -9,6 +9,7 @@ pub(crate) mod layout;
 pub(crate) mod layout_editor;
 pub(crate) mod logs;
 pub(crate) mod ngrok_setup;
+pub(crate) mod sessions_graph;
 pub(crate) mod settings;
 pub(crate) mod text;
 pub(crate) mod usage_table;

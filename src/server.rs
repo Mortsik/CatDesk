@@ -29,7 +29,10 @@ use crate::project_scope;
 use crate::request_lifecycle::{RequestStage, TerminalReason};
 use crate::request_workers::{RequestClass, RequestDeadlineStage, run_timed};
 use crate::result_store::LargeResultStore;
-use crate::session_context::{ProjectStateChange, SessionContextStore};
+use crate::session_context::{
+    ObservedProject, ProjectStateChange, STATELESS_FLOW_ID, SessionContextStore, SessionRef,
+    flow_id_for_namespace,
+};
 use crate::state::{
     AgentsPathMode, FlowBootstrapWidget, FlowDirection, ServerUiEvent, SharedState, ShowDetailMode,
     TokenStatsLayout, UsageTotals, parse_seed_hex, save_agents_path_mode, save_show_detail_mode,
@@ -37,10 +40,11 @@ use crate::state::{
 };
 use crate::usage_pricing;
 
-const STATELESS_FLOW_ID: &str = "stateless";
 const MCP_HTTP_REQUEST_MAX_DURATION: StdDuration = StdDuration::from_secs(120);
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 const OPENAI_SESSION_META_KEY: &str = "openai/session";
+/// Namespaces derived from `_meta openai/session` start with this prefix.
+const OPENAI_NAMESPACE_PREFIX: &str = "openai:";
 #[derive(Clone, Debug)]
 struct ClientSession {
     id: Option<String>,
@@ -59,12 +63,15 @@ impl ClientSession {
             .map(str::trim)
             .filter(|value| !value.is_empty() && value.len() <= 512)
             .map(str::to_string);
+        // Namespaces are exactly what they always were: the header id itself,
+        // or `openai:<hash>` for the `_meta` id. The two sources are not
+        // disjoint (a header may literally be `openai:<hash>`); the server has
+        // always treated such ids as one session (jobs, results, instruction
+        // gate), and the TUI now shows that one session once. The flow id is a
+        // function of the namespace alone, so one namespace is one context and
+        // one row.
         if let Some(id) = header_id {
-            let flow_id = Self::hashed_flow_id(&id);
-            return Self {
-                id: Some(id),
-                flow_id,
-            };
+            return Self::from_namespace(id);
         }
 
         let openai_session = body
@@ -79,10 +86,7 @@ impl ClientSession {
             OPENAI_SESSION_META_KEY.hash(&mut hasher);
             session_id.hash(&mut hasher);
             let digest = hasher.finish();
-            return Self {
-                id: Some(format!("openai:{digest:016x}")),
-                flow_id: format!("session:{digest:016x}"),
-            };
+            return Self::from_namespace(format!("{OPENAI_NAMESPACE_PREFIX}{digest:016x}"));
         }
 
         Self {
@@ -91,14 +95,24 @@ impl ClientSession {
         }
     }
 
-    fn hashed_flow_id(session_id: &str) -> String {
-        let mut hasher = DefaultHasher::new();
-        session_id.hash(&mut hasher);
-        format!("session:{:016x}", hasher.finish())
+    fn from_namespace(namespace: String) -> Self {
+        Self {
+            flow_id: flow_id_for_namespace(&namespace),
+            id: Some(namespace),
+        }
     }
 
     fn namespace(&self) -> Option<&str> {
         self.id.as_deref()
+    }
+
+    /// The session as the context store keys it, with the flow id derived here
+    /// (once) so the store can keep it next to the context for the TUI.
+    fn context_ref(&self) -> SessionRef<'_> {
+        SessionRef {
+            namespace: self.id.as_deref(),
+            flow_id: Some(self.flow_id.as_str()),
+        }
     }
 }
 
@@ -111,9 +125,14 @@ struct InstructionGate {
 }
 
 impl InstructionGate {
+    #[cfg(test)]
     fn with_anonymous(called: bool) -> Self {
+        Self::with_contexts(SessionContextStore::with_anonymous(called))
+    }
+
+    fn with_contexts(contexts: SessionContextStore) -> Self {
         Self {
-            contexts: SessionContextStore::with_anonymous(called),
+            contexts,
             large_results: LargeResultStore::new_default()
                 .expect("create server large-result store"),
             remote_connected_desired: Arc::new(AtomicBool::new(false)),
@@ -158,7 +177,7 @@ impl InstructionGate {
     }
 
     fn is_called(&self, session: &ClientSession) -> bool {
-        self.contexts.instruction_called(session.namespace())
+        self.contexts.instruction_called(session.context_ref())
     }
 
     fn large_results(&self) -> &LargeResultStore {
@@ -169,19 +188,19 @@ impl InstructionGate {
     /// reported. Only called after a successful `catdesk_instruction`.
     fn complete(&self, session: &ClientSession, report: InstructionReport) {
         self.contexts
-            .complete_instruction(session.namespace(), report);
+            .complete_instruction(session.context_ref(), report);
     }
 
     #[cfg(test)]
     fn mark_called(&self, session: &ClientSession) {
-        self.contexts.mark_instruction_called(session.namespace());
+        self.contexts.mark_instruction_called(session.context_ref());
     }
 
     /// Usage bucket for the session's tool calls: the model it last reported, or
     /// the unpriced bucket when it reported none (or one without a listed rate).
     fn usage_bucket(&self, session: &ClientSession) -> String {
         self.contexts
-            .instruction_report(session.namespace())
+            .instruction_report(session.context_ref())
             .map_or_else(
                 || usage_pricing::bucket_for_model(None),
                 |report| report.usage_bucket(),
@@ -198,11 +217,12 @@ impl InstructionGate {
     ) -> Option<&'static str> {
         match selection {
             Selection::Others => {
-                self.contexts.mark_other_model_pending(session.namespace());
+                self.contexts
+                    .mark_other_model_pending(session.context_ref());
                 Some(instruction_model::OTHER_MODEL_RETRY_MESSAGE)
             }
             Selection::Unlisted { .. }
-                if !self.contexts.other_model_pending(session.namespace()) =>
+                if !self.contexts.other_model_pending(session.context_ref()) =>
             {
                 Some(instruction_model::UNLISTED_MODEL_MESSAGE)
             }
@@ -211,15 +231,21 @@ impl InstructionGate {
     }
 
     fn forget(&self, session: &ClientSession) {
-        self.contexts.forget(session.namespace());
+        self.contexts.forget(session.context_ref());
     }
 
     fn has_named_sessions(&self) -> bool {
         self.contexts.has_named_sessions()
     }
 
+    #[cfg(test)]
     fn active_project(&self, session: &ClientSession) -> Option<std::path::PathBuf> {
-        self.contexts.active_project(session.namespace())
+        self.contexts.active_project(session.context_ref())
+    }
+
+    /// The session's project and the identity of the selection that set it.
+    fn observe_project(&self, session: &ClientSession) -> Option<ObservedProject> {
+        self.contexts.observe_project(session.context_ref())
     }
 
     fn set_active_project(
@@ -228,11 +254,13 @@ impl InstructionGate {
         project: std::path::PathBuf,
     ) -> ProjectStateChange {
         self.contexts
-            .set_active_project(session.namespace(), project)
+            .set_active_project(session.context_ref(), project)
     }
 
-    fn clear_active_project(&self, session: &ClientSession) -> bool {
-        self.contexts.clear_active_project(session.namespace())
+    /// Clears the session's project only while it is still the selection `observed`.
+    fn clear_active_project_if(&self, session: &ClientSession, observed: &ObservedProject) -> bool {
+        self.contexts
+            .clear_active_project_if(session.context_ref(), observed)
     }
 
     #[cfg(test)]
@@ -250,7 +278,8 @@ struct ServerState {
     catdesk_instruction_called: InstructionGate,
 }
 
-/// Build the axum router.
+/// Build the axum router with a private session context store (no TUI reads it).
+#[cfg(test)]
 pub fn router(
     app_state: SharedState,
     devtools: Option<Arc<Mutex<DevtoolsBridge>>>,
@@ -258,12 +287,33 @@ pub fn router(
     mcp_path: String,
     ui_events: Sender<ServerUiEvent>,
 ) -> Router {
+    router_with_contexts(
+        app_state,
+        devtools,
+        command_jobs,
+        mcp_path,
+        ui_events,
+        SessionContextStore::with_anonymous(false),
+    )
+}
+
+/// Build the axum router on a session context store the TUI also holds
+/// (`AppState::session_contexts`), so it reads each session's project and
+/// model straight from the server's own state.
+pub fn router_with_contexts(
+    app_state: SharedState,
+    devtools: Option<Arc<Mutex<DevtoolsBridge>>>,
+    command_jobs: CommandJobManager,
+    mcp_path: String,
+    ui_events: Sender<ServerUiEvent>,
+    contexts: SessionContextStore,
+) -> Router {
     let state = ServerState {
         app: app_state,
         devtools,
         command_jobs,
         ui_events,
-        catdesk_instruction_called: InstructionGate::with_anonymous(false),
+        catdesk_instruction_called: InstructionGate::with_contexts(contexts),
     };
     let secret_prefix = mcp_path
         .strip_suffix("/mcp")
@@ -1825,6 +1875,110 @@ mod tests {
         headers.insert(MCP_SESSION_ID_HEADER, "header-session".parse().unwrap());
         let header_session = ClientSession::from_request(&headers, Some(&body_a));
         assert_eq!(header_session.namespace(), Some("header-session"));
+    }
+
+    #[test]
+    fn namespaces_are_unchanged_and_every_namespace_has_exactly_one_flow_id_and_row() {
+        let header = |id: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(MCP_SESSION_ID_HEADER, id.parse().unwrap());
+            ClientSession::from_request(&headers, None)
+        };
+        let meta = |session_id: &str| {
+            let bytes = tool_call_body("read", json!({ "paths": ["x"] }));
+            let mut body: Value = serde_json::from_slice(&bytes).expect("parse tool call");
+            body["params"]["_meta"]["openai/session"] = json!(session_id);
+            ClientSession::from_request(&HeaderMap::new(), Some(&body))
+        };
+
+        // (e) Namespaces are what they always were: the header id itself, and
+        // "openai:" + the 64-bit hash of the meta key and id for _meta sessions.
+        for id in ["plain-session", "openai:abc", "mcp:0123", "openai:"] {
+            assert_eq!(header(id).namespace(), Some(id));
+        }
+        let origin_digest = {
+            let mut hasher = DefaultHasher::new();
+            OPENAI_SESSION_META_KEY.hash(&mut hasher);
+            "chat-a".hash(&mut hasher);
+            hasher.finish()
+        };
+        let chat_a = meta("chat-a");
+        assert_eq!(
+            chat_a.namespace(),
+            Some(format!("openai:{origin_digest:016x}").as_str())
+        );
+
+        // (a)(b) Ordinary header and meta sessions: distinct namespaces, flow
+        // ids and snapshot rows, none leaking the raw id.
+        let plain = header("plain-session");
+        assert_ne!(plain.namespace(), chat_a.namespace());
+        assert_ne!(plain.flow_id, chat_a.flow_id);
+        for session in [&plain, &chat_a] {
+            assert!(session.flow_id.starts_with("session:"));
+            assert!(!session.flow_id.contains("plain-session"));
+            assert!(!session.flow_id.contains("chat-a"));
+        }
+
+        // (c) A header equal to a meta namespace string is the same session, as
+        // it has always been for jobs, results and the instruction gate: same
+        // namespace, same flow id, one context, one row.
+        let lookalike = header(chat_a.namespace().unwrap());
+        assert_eq!(lookalike.namespace(), chat_a.namespace());
+        assert_eq!(lookalike.flow_id, chat_a.flow_id);
+
+        // The flow id depends on the namespace alone.
+        assert_eq!(
+            flow_id_for_namespace("plain-session"),
+            plain.flow_id,
+            "header flow id is the namespace's"
+        );
+        assert_eq!(
+            flow_id_for_namespace(chat_a.namespace().unwrap()),
+            chat_a.flow_id
+        );
+        assert_eq!(meta("chat-a").flow_id, chat_a.flow_id);
+
+        let gate = InstructionGate::with_anonymous(false);
+        gate.set_active_project(&chat_a, PathBuf::from("/work/one"));
+        gate.set_active_project(&lookalike, PathBuf::from("/work/two"));
+        gate.set_active_project(&plain, PathBuf::from("/work/three"));
+        let ids = [chat_a.flow_id.as_str(), plain.flow_id.as_str()];
+        let views = gate.contexts.snapshot_for_flows(&ids);
+        // One context for the shared namespace (the later selection won), one for the other.
+        assert_eq!(views.len(), 2);
+        let label = |flow_id: &str| views[flow_id].project.as_ref().map(|p| p.label.as_str());
+        assert_eq!(label(&chat_a.flow_id), Some("two"));
+        assert_eq!(label(&plain.flow_id), Some("three"));
+
+        // (d) Many distinct namespaces: distinct flow ids and snapshot entries.
+        let sessions: Vec<ClientSession> = (0..200)
+            .map(|index| header(&format!("session-{index}")))
+            .collect();
+        let flow_ids: std::collections::HashSet<&str> = sessions
+            .iter()
+            .map(|session| session.flow_id.as_str())
+            .collect();
+        assert_eq!(flow_ids.len(), sessions.len());
+        for (index, session) in sessions.iter().enumerate() {
+            gate.set_active_project(session, PathBuf::from(format!("/work/project-{index}")));
+        }
+        let all: Vec<&str> = flow_ids.iter().copied().collect();
+        let views = gate.contexts.snapshot_for_flows(&all);
+        assert_eq!(views.len(), sessions.len());
+        for (index, session) in sessions.iter().enumerate() {
+            assert_eq!(
+                views[&session.flow_id]
+                    .project
+                    .as_ref()
+                    .map(|p| p.label.clone()),
+                Some(format!("project-{index}"))
+            );
+        }
+        // Anonymous requests keep the process-wide flow.
+        assert_eq!(
+            ClientSession::from_request(&HeaderMap::new(), None).flow_id,
+            STATELESS_FLOW_ID
+        );
     }
 
     #[test]
@@ -3535,24 +3689,13 @@ mod tests {
             .instruction_report(session_a.namespace())
             .expect("session a report");
         assert_eq!(report.model_name(), "GPT-6.2 Astra");
-        let mut reported = Vec::new();
-        while let Ok(event) = ui_rx.try_recv() {
-            if let ServerUiEvent::RecordInstructionReport {
-                flow_id,
-                model,
-                environment,
-            } = event
-            {
-                reported.push((flow_id, model, environment));
-            }
-        }
+        // The TUI reads the report straight from the shared store, by flow id.
+        let views = gate
+            .contexts
+            .snapshot_for_flows(&[session_a.flow_id.as_str()]);
         assert_eq!(
-            reported,
-            vec![(
-                session_a.flow_id.clone(),
-                "GPT-6.2 Astra".to_string(),
-                "Work"
-            )]
+            views[&session_a.flow_id].report,
+            Some(("GPT-6.2 Astra".to_string(), "Work"))
         );
 
         // An unlisted ID needs the `others` announcement from the same session.
@@ -4171,8 +4314,19 @@ mod tests {
                 .expect("canonical explicit cwd"),
             project.canonicalize().expect("canonical expected project")
         );
+        // The TUI pulls the selection from the store: the basename and a path
+        // hash, never the path.
+        let shown = |gate: &InstructionGate| {
+            gate.contexts
+                .snapshot_for_flows(&[session.flow_id.as_str()])
+                .get(&session.flow_id)
+                .and_then(|view| view.project.clone())
+                .map(|project| project.label)
+        };
+        assert_eq!(shown(&gate).as_deref(), Some("repo-a"));
 
         let implicit_body = tool_call_body("run_command", json!({ "command": "pwd" }));
+        let server_state_for_clear = server_state.clone();
         let implicit_response = post_mcp_http(
             State(server_state),
             modern_mcp_headers_for_session(&implicit_body, session_id),
@@ -4202,8 +4356,241 @@ mod tests {
                 .map(|path| path.canonicalize().expect("canonical selected project")),
             Some(project.canonicalize().expect("canonical expected project"))
         );
+        assert_eq!(shown(&gate).as_deref(), Some("repo-a"));
+
+        // A project that disappears clears the selection and the TUI label.
+        std::fs::remove_dir_all(&project).expect("remove project");
+        let after_body = tool_call_body("run_command", json!({ "command": "pwd" }));
+        let after_response = post_mcp_http(
+            State(server_state_for_clear),
+            modern_mcp_headers_for_session(&after_body, session_id),
+            None,
+            after_body,
+        )
+        .await;
+        assert_eq!(after_response.status(), StatusCode::OK);
+        assert_eq!(gate.active_project(&session), None);
+        assert_eq!(shown(&gate), None);
 
         let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_dir_all(workspace_root);
+        let _ = std::fs::remove_dir_all(config_root);
+    }
+
+    #[test]
+    fn a_stale_clear_cannot_erase_a_project_selected_since_it_was_observed() {
+        let workspace_root = unique_temp_path("catdesk-clear-race-workspace");
+        let repo_y = workspace_root.join("repo-y");
+        std::fs::create_dir_all(repo_y.join(".git")).expect("create repo-y");
+        let root = workspace_root.to_string_lossy().into_owned();
+        let gate = InstructionGate::with_anonymous(false);
+        let body = tool_call_body("run_command", json!({ "command": "pwd" }));
+        let session = ClientSession::from_headers(&modern_mcp_headers_for_session(&body, "race"));
+
+        // Request 1 observes the invalid project X...
+        let invalid_x = workspace_root.join("gone-x");
+        gate.set_active_project(&session, invalid_x.clone());
+        let observed = gate.observe_project(&session).expect("observed project");
+        assert!(
+            project_scope::valid_active_project(FsPath::new(&root), Some(&observed.path)).is_none()
+        );
+        // ...request 2 selects the valid Y before 1 gets to clear...
+        let valid_y = repo_y.canonicalize().unwrap();
+        gate.set_active_project(&session, valid_y.clone());
+        // ...so the conditional clear does nothing.
+        assert!(!gate.clear_active_project_if(&session, &observed));
+        assert_eq!(gate.active_project(&session), Some(valid_y.clone()));
+        assert_eq!(
+            resolve_active_project(&gate, &session, &root),
+            Some(valid_y.clone())
+        );
+
+        // An invalid project that nobody replaced is cleared by resolution.
+        gate.set_active_project(&session, invalid_x.clone());
+        assert_eq!(resolve_active_project(&gate, &session, &root), None);
+        assert_eq!(gate.active_project(&session), None);
+        assert!(
+            gate.contexts
+                .snapshot_for_flows(&[session.flow_id.as_str()])
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn a_stale_clear_cannot_erase_the_same_path_selected_again_since() {
+        let workspace_root = unique_temp_path("catdesk-clear-aba-workspace");
+        let project_x = workspace_root.join("repo-x");
+        std::fs::create_dir_all(&workspace_root).expect("create workspace");
+        let root = workspace_root.to_string_lossy().into_owned();
+        let gate = InstructionGate::with_anonymous(false);
+        let body = tool_call_body("run_command", json!({ "command": "pwd" }));
+        let session = ClientSession::from_headers(&modern_mcp_headers_for_session(&body, "aba"));
+
+        // Request A selected X, then X vanished: A observes it invalid.
+        gate.set_active_project(&session, project_x.clone());
+        let observed = gate.observe_project(&session).expect("observed project");
+        assert!(
+            project_scope::valid_active_project(FsPath::new(&root), Some(&observed.path)).is_none()
+        );
+        // Before A clears, X is recreated and request B selects it again.
+        std::fs::create_dir_all(project_x.join(".git")).expect("recreate repo-x");
+        assert_eq!(
+            gate.set_active_project(&session, project_x.clone()),
+            ProjectStateChange::Unchanged
+        );
+        let reselected = gate.observe_project(&session).expect("reselected project");
+        assert_eq!(reselected.path, observed.path);
+        assert_ne!(reselected, observed, "a new selection has its own identity");
+
+        // A's stale clear is a no-op: B's valid selection survives.
+        assert!(!gate.clear_active_project_if(&session, &observed));
+        assert_eq!(gate.active_project(&session), Some(project_x.clone()));
+        assert!(
+            gate.contexts
+                .snapshot_for_flows(&[session.flow_id.as_str()])
+                .contains_key(&session.flow_id)
+        );
+        // The current selection can still be cleared.
+        assert!(gate.clear_active_project_if(&session, &reselected));
+        assert_eq!(gate.active_project(&session), None);
+
+        let _ = std::fs::remove_dir_all(workspace_root);
+    }
+
+    #[tokio::test]
+    async fn tui_reads_session_context_from_the_store_whatever_the_event_queue_does() {
+        let _env = crate::test_serialization::lock_env();
+        let workspace_root = unique_temp_path("catdesk-pull-workspace");
+        let config_root = unique_temp_path("catdesk-pull-config");
+        let project_a = workspace_root.join("repo-a");
+        let project_b = workspace_root.join("repo-b");
+        std::fs::create_dir_all(project_a.join(".git")).expect("create repo-a");
+        std::fs::create_dir_all(project_b.join(".git")).expect("create repo-b");
+        std::fs::create_dir_all(&config_root).expect("create config dir");
+        let app = AppState::new_for_test(
+            8787,
+            workspace_root.to_string_lossy().into_owned(),
+            config_root.join("config.toml"),
+        )
+        .expect("create app state");
+        // The gate and the TUI hold the same store, as in the running server.
+        let gate = InstructionGate::with_contexts(app.session_contexts.clone());
+        let app_state = Arc::new(Mutex::new(app));
+        const QUEUE: usize = 4;
+        let (ui_tx, _ui_rx) = channel(QUEUE);
+        let server_state = ServerState {
+            app: app_state.clone(),
+            devtools: None,
+            command_jobs: CommandJobManager::new(),
+            ui_events: ui_tx.clone(),
+            catdesk_instruction_called: gate.clone(),
+        };
+        let sid = "pull-session";
+        let probe = tool_call_body("run_command", json!({ "command": "pwd" }));
+        let session = ClientSession::from_headers(&modern_mcp_headers_for_session(&probe, sid));
+        let flow_id = session.flow_id.clone();
+
+        // What the TUI draws right now: no events are applied anywhere.
+        let tui = || async {
+            let app = app_state.lock().await;
+            app.session_views(&[flow_id.as_str()])
+                .remove(&flow_id)
+                .map(|view| (view.project.map(|project| project.label), view.report))
+        };
+        let in_project = |project: &std::path::Path| json!({ "command": "pwd", "cwd": project.to_string_lossy() });
+        let astra = Some(("GPT-6.2 Astra".to_string(), "Work"));
+        assert_eq!(tui().await, None);
+
+        // The UI event queue is full from the start: nothing can be lost
+        // because nothing travels through it.
+        for _ in 0..QUEUE {
+            ui_tx
+                .try_send(ServerUiEvent::IncrementRequestCount)
+                .expect("fill UI event queue");
+        }
+        let ok = call_as_session(
+            &server_state,
+            sid,
+            "catdesk_instruction",
+            instruction_arguments("gpt-6.2", "astra", "work"),
+        )
+        .await;
+        assert_eq!(tool_error_text(&ok), None, "{ok}");
+        assert_eq!(tui().await, Some((None, astra.clone())));
+
+        let response =
+            call_as_session(&server_state, sid, "run_command", in_project(&project_a)).await;
+        assert_eq!(tool_error_text(&response), None, "{response}");
+        assert_eq!(
+            tui().await,
+            Some((Some("repo-a".to_string()), astra.clone()))
+        );
+
+        // Switching projects shows at once.
+        let response =
+            call_as_session(&server_state, sid, "run_command", in_project(&project_b)).await;
+        assert_eq!(tool_error_text(&response), None, "{response}");
+        assert_eq!(
+            tui().await,
+            Some((Some("repo-b".to_string()), astra.clone()))
+        );
+
+        // The project vanishing clears it on the next request; the report stays.
+        std::fs::remove_dir_all(&project_b).expect("remove repo-b");
+        let _ = call_as_session(
+            &server_state,
+            sid,
+            "run_command",
+            json!({ "command": "pwd" }),
+        )
+        .await;
+        assert_eq!(tui().await, Some((None, astra.clone())));
+
+        // Eviction: the context is simply gone, and a re-created one is clean.
+        gate.forget(&session);
+        assert_eq!(tui().await, None);
+        let response =
+            call_as_session(&server_state, sid, "run_command", in_project(&project_a)).await;
+        assert_eq!(tool_error_text(&response), None, "{response}");
+        // Nothing of the previous context survives re-creation: not the
+        // instruction gate, not the model report.
+        let blocked = call_as_session(
+            &server_state,
+            sid,
+            "read",
+            json!({ "paths": [project_a.join("x").to_string_lossy()] }),
+        )
+        .await;
+        assert_eq!(
+            blocked.pointer("/result/structuredContent/errorCode"),
+            Some(&json!("CATDESK_INSTRUCTION_REQUIRED"))
+        );
+        assert!(!gate.is_called(&session));
+        assert_eq!(
+            gate.contexts.instruction_report(session.context_ref()),
+            None
+        );
+        assert_eq!(
+            tui().await.map(|(project, _)| project),
+            Some(Some("repo-a".to_string()))
+        );
+
+        // The capacity cap evicts the oldest contexts the same way.
+        for index in 0..1_100 {
+            let filler = format!("filler-{index}");
+            gate.contexts.set_active_project(
+                SessionRef {
+                    namespace: Some(filler.as_str()),
+                    flow_id: Some(filler.as_str()),
+                },
+                project_a.clone(),
+            );
+        }
+        assert!(!gate.contains_named_session(sid));
+        assert_eq!(tui().await, None);
+
         let _ = std::fs::remove_dir_all(workspace_root);
         let _ = std::fs::remove_dir_all(config_root);
     }
@@ -5193,6 +5580,29 @@ fn tool_call_succeeded(resp: &mcp::JsonRpcResponse) -> bool {
             .is_some_and(|result| result.get("isError").and_then(Value::as_bool) != Some(true))
 }
 
+/// The session's active project if it is still valid for this workspace. A
+/// stale one is dropped from the store, but only if it is still the very
+/// selection this request saw (not merely the same path chosen again): a concurrent request may have selected a valid project since,
+/// and that selection must survive.
+fn resolve_active_project(
+    gate: &InstructionGate,
+    session: &ClientSession,
+    workspace_root: &str,
+) -> Option<PathBuf> {
+    let workspace = FsPath::new(workspace_root);
+    let observed = gate.observe_project(session)?;
+    if let Some(valid) = project_scope::valid_active_project(workspace, Some(&observed.path)) {
+        return Some(valid);
+    }
+    if gate.clear_active_project_if(session, &observed) {
+        crate::diagnostics::event("session_project_cleared");
+        return None;
+    }
+    // Lost the race: judge what the other request left there.
+    let current = gate.observe_project(session)?;
+    project_scope::valid_active_project(workspace, Some(&current.path))
+}
+
 fn record_project_selection(gate: &InstructionGate, session: &ClientSession, project: PathBuf) {
     match gate.set_active_project(session, project) {
         ProjectStateChange::Selected => crate::diagnostics::event("session_project_selected"),
@@ -5335,18 +5745,11 @@ async fn post_mcp_inner(
     }
 
     let show_detail_mode = show_detail_mode.unwrap_or(app_show_detail_mode);
-    let stored_active_project = s.catdesk_instruction_called.active_project(&client_session);
-    let active_project = project_scope::valid_active_project(
-        FsPath::new(&workspace_root),
-        stored_active_project.as_deref(),
+    let active_project = resolve_active_project(
+        &s.catdesk_instruction_called,
+        &client_session,
+        &workspace_root,
     );
-    if stored_active_project.is_some() && active_project.is_none() {
-        if s.catdesk_instruction_called
-            .clear_active_project(&client_session)
-        {
-            crate::diagnostics::event("session_project_cleared");
-        }
-    }
     let project_signal = project_signal_for_request(&req, &workspace_root);
     let selection = (req.method == "tools/call"
         && req.params.get("name").and_then(Value::as_str) == Some("catdesk_instruction"))
@@ -5406,13 +5809,6 @@ async fn post_mcp_inner(
                 && let Some(report) = choice.report()
             {
                 usage_bucket = report.usage_bucket();
-                let _ = s
-                    .ui_events
-                    .try_send(ServerUiEvent::RecordInstructionReport {
-                        flow_id: flow_id.clone(),
-                        model: report.model_name(),
-                        environment: report.environment.label(),
-                    });
                 s.catdesk_instruction_called
                     .complete(&client_session, report);
             }

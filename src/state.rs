@@ -155,20 +155,82 @@ struct UsageRateSample {
     cost: CostEstimate,
 }
 
-/// Model and environment a session reported through `catdesk_instruction`,
-/// keyed by flow id for the TUI.
+/// The project a session works in, as the TUI may see it: the sanitized root
+/// basename plus a 64-bit hash of the canonical root path, never the path
+/// itself. The hash is the project's identity; only when two projects share a
+/// basename does the display add its last four hex digits.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionInstructionReport {
-    /// Display name such as `GPT-6.2 Sol`, `Unknown` or a custom model ID.
-    pub model: String,
-    /// `Chat`, `Work` or `Dot`.
-    pub environment: &'static str,
-    recorded_at_ms: u128,
+pub struct SessionProject {
+    pub label: String,
+    pub id: u64,
 }
 
-/// Bound on remembered session reports; sessions that never send DELETE would
-/// otherwise grow the map for the whole process lifetime.
-const MAX_SESSION_REPORTS: usize = 1_024;
+impl SessionProject {
+    /// `None` when the root has no usable basename. May touch the disk to
+    /// resolve the canonical root.
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        use std::hash::{Hash, Hasher};
+        let label = project_display_label(path)?;
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        canonical.hash(&mut hasher);
+        Some(Self {
+            label,
+            id: hasher.finish(),
+        })
+    }
+
+    /// The short, display-only form of an identity: its last four hex digits.
+    pub(crate) fn short_id(id: u64) -> String {
+        format!("{:04x}", id & 0xffff)
+    }
+}
+
+/// Longest project label kept; the TUI trims further to its column.
+const MAX_PROJECT_LABEL_CHARS: usize = 48;
+
+/// Strips controls, path separators and bidi overrides so a directory name is
+/// safe to draw in the TUI.
+fn sanitize_display_label(name: &str) -> Option<String> {
+    let clean: String = name
+        .chars()
+        .filter(|&ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '/' | '\\'
+                        | '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.chars().take(MAX_PROJECT_LABEL_CHARS).collect())
+}
+
+/// Display label for a session's active project: the project root's basename.
+pub(crate) fn project_display_label(project: &Path) -> Option<String> {
+    sanitize_display_label(&project.file_name()?.to_string_lossy())
+}
+
+/// Display label for the workspace root. A root directly inside a home
+/// directory is named for the user, so it gets no label.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn workspace_display_label(workspace: &Path) -> Option<String> {
+    if workspace
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|parent| {
+            parent == "home" || parent == "Users" || parent == "Documents and Settings"
+        })
+    {
+        return None;
+    }
+    project_display_label(workspace)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -652,12 +714,6 @@ pub enum ServerUiEvent {
         /// Priced by the session's reported model; unpriced when it has none.
         cost: CostEstimate,
     },
-    /// Sent after a successful `catdesk_instruction` for the session's flow.
-    RecordInstructionReport {
-        flow_id: String,
-        model: String,
-        environment: &'static str,
-    },
     Log {
         level: &'static str,
         message: String,
@@ -828,8 +884,10 @@ pub struct AppState {
     pub daily_usage_by_model: DailyUsageByModel,
     pub session_usage_totals: UsageTotals,
     pub session_usage_cost: CostEstimate,
-    /// Latest `catdesk_instruction` report per flow id (hashed session id).
-    session_reports: HashMap<String, SessionInstructionReport>,
+    /// The server's per-session contexts (project, reported model), shared
+    /// with the server's instruction gate. The TUI reads them straight from
+    /// here (see [`Self::session_views`]); nothing is pushed through events.
+    pub(crate) session_contexts: crate::session_context::SessionContextStore,
     usage_rate_samples: VecDeque<UsageRateSample>,
     usage_persistence: UsagePersistence,
     pub command_jobs: CommandJobManager,
@@ -1269,7 +1327,7 @@ impl AppState {
             daily_usage_by_model: config.daily_usage_by_model,
             session_usage_totals: UsageTotals::default(),
             session_usage_cost: CostEstimate::default(),
-            session_reports: HashMap::new(),
+            session_contexts: crate::session_context::SessionContextStore::with_anonymous(false),
             usage_rate_samples: VecDeque::new(),
             usage_persistence: UsagePersistence::new(config_path.clone()),
             command_jobs: crate::job_store::JobStore::default_dir()
@@ -1634,13 +1692,6 @@ impl AppState {
             } => {
                 self.record_flow_turn_usage(&flow_id, tool_input_tokens, tool_output_tokens, cost);
             }
-            ServerUiEvent::RecordInstructionReport {
-                flow_id,
-                model,
-                environment,
-            } => {
-                self.record_session_report(&flow_id, model, environment);
-            }
             ServerUiEvent::Log { level, message } => {
                 self.log(level, message);
             }
@@ -1825,46 +1876,20 @@ impl AppState {
         flow.turn_cost = Some(cost);
     }
 
-    /// Remembers the model and environment a session reported. Keyed by flow id
-    /// so it survives the flow lane being pruned and recreated.
-    pub fn record_session_report(
-        &mut self,
-        flow_id: &str,
-        model: String,
-        environment: &'static str,
-    ) {
-        if !self.session_reports.contains_key(flow_id)
-            && self.session_reports.len() >= MAX_SESSION_REPORTS
-            && let Some(oldest) = self
-                .session_reports
-                .iter()
-                .min_by_key(|(_, report)| report.recorded_at_ms)
-                .map(|(id, _)| id.clone())
-        {
-            self.session_reports.remove(&oldest);
-        }
-        self.session_reports.insert(
-            flow_id.to_string(),
-            SessionInstructionReport {
-                model,
-                environment,
-                recorded_at_ms: now_unix_millis(),
-            },
-        );
-    }
-
-    /// Model and environment the session behind `flow_id` last reported.
-    /// Read by the TUI sessions panel; rendering is not wired up yet.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn session_report(&self, flow_id: &str) -> Option<&SessionInstructionReport> {
-        self.session_reports.get(flow_id)
+    /// What the server holds for these flows right now (project, reported
+    /// model), read from the authoritative store in one pass. Flows without a
+    /// live context are absent.
+    pub(crate) fn session_views(
+        &self,
+        flow_ids: &[&str],
+    ) -> HashMap<String, crate::session_context::SessionView> {
+        self.session_contexts.snapshot_for_flows(flow_ids)
     }
 
     pub fn begin_flow_close(&mut self, flow_id: &str) {
         let now_ms = now_unix_millis();
         self.connected_chat_ids.remove(flow_id);
         self.flow_bootstrap_progress.remove(flow_id);
-        self.session_reports.remove(flow_id);
         if let Some(flow) = self.flows.iter_mut().find(|flow| flow.flow_id == flow_id) {
             if flow.closing_started_ms.is_none() {
                 flow.closing_started_ms = Some(now_ms);
@@ -2886,18 +2911,8 @@ toolCallCount = 0
             tool_output_tokens: 45,
             cost: CostEstimate::default(),
         });
-        app.apply_server_ui_event(ServerUiEvent::RecordInstructionReport {
-            flow_id: "dropped-flow".to_string(),
-            model: "GPT-6 Sol".to_string(),
-            environment: "Chat",
-        });
 
         assert!(app.flows.is_empty());
-        assert_eq!(
-            app.session_report("dropped-flow").map(|r| r.model.as_str()),
-            Some("GPT-6 Sol"),
-            "a report must outlive a dropped flow event"
-        );
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace);
     }
@@ -2965,34 +2980,44 @@ toolCallCount = 0
     }
 
     #[test]
-    fn session_reports_are_replaced_dropped_on_close_and_bounded() {
-        let (mut app, workspace, config_path) = test_app("catdesk-session-reports");
-
-        app.apply_server_ui_event(ServerUiEvent::RecordInstructionReport {
-            flow_id: "session:a".to_string(),
-            model: "GPT-6.2 Sol".to_string(),
-            environment: "Chat",
-        });
-        app.record_session_report("session:a", "GPT-6.1 Terra".to_string(), "Work");
-        let report = app.session_report("session:a").expect("report");
-        assert_eq!(report.model, "GPT-6.1 Terra");
-        assert_eq!(report.environment, "Work");
-        assert!(app.session_report("session:b").is_none());
-
-        app.begin_flow_close("session:a");
-        assert!(app.session_report("session:a").is_none());
-
-        for index in 0..MAX_SESSION_REPORTS + 5 {
-            app.record_session_report(&format!("session:{index}"), "Unknown".to_string(), "Dot");
-        }
-        assert_eq!(app.session_reports.len(), MAX_SESSION_REPORTS);
-        assert!(
-            app.session_report(&format!("session:{}", MAX_SESSION_REPORTS + 4))
-                .is_some()
+    fn project_ids_tell_same_named_roots_apart_without_exposing_paths() {
+        let a = SessionProject::from_path(Path::new("/work/one/app")).expect("project");
+        let b = SessionProject::from_path(Path::new("/work/two/app")).expect("project");
+        assert_eq!((a.label.as_str(), b.label.as_str()), ("app", "app"));
+        assert_ne!(a.id, b.id);
+        // The display suffix is the low 16 bits of the 64-bit identity.
+        assert_eq!(SessionProject::short_id(a.id).len(), 4);
+        assert_eq!(
+            SessionProject::short_id(a.id),
+            format!("{:04x}", a.id & 0xffff)
         );
+        assert_eq!(
+            a,
+            SessionProject::from_path(Path::new("/work/one/app")).unwrap()
+        );
+        assert_eq!(SessionProject::from_path(Path::new("/")), None);
+    }
 
-        let _ = std::fs::remove_file(config_path);
-        let _ = std::fs::remove_dir_all(workspace);
+    #[test]
+    fn display_labels_are_basenames_without_paths_or_home_names() {
+        assert_eq!(
+            project_display_label(Path::new("/work/repo/app")).as_deref(),
+            Some("app")
+        );
+        assert_eq!(project_display_label(Path::new("/")), None);
+        assert_eq!(
+            workspace_display_label(Path::new("/work/repo")).as_deref(),
+            Some("repo")
+        );
+        assert_eq!(
+            workspace_display_label(Path::new("/home/example-user")),
+            None
+        );
+        let long = format!("/w/{}", "x".repeat(200));
+        assert_eq!(
+            project_display_label(Path::new(&long)).map(|label| label.chars().count()),
+            Some(MAX_PROJECT_LABEL_CHARS)
+        );
     }
 
     #[test]
