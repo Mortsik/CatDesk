@@ -4,26 +4,33 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::CHATGPT_CONNECTOR_SETTINGS_URL;
-use crate::mascot::{TUI_MASCOT_BLOCK_HEIGHT, TUI_MASCOT_BLOCK_WIDTH, render_tui_lines};
+use crate::mascot::{TUI_MASCOT_BLOCK_HEIGHT, TUI_MASCOT_BLOCK_WIDTH, render_tui_lines_fitting};
 use crate::palette::{Palette, TUI_PALETTE};
 use crate::perf_metrics;
-use crate::state::{AppState, FlowLane};
-use crate::tui::chrome::{draw_footer_version, draw_tui_title, render_toast};
+use crate::state::AppState;
+use crate::tui::chrome::{draw_tui_title, render_toast};
 use crate::tui::flow::{
-    active_bootstrap_status_flow, flow_bootstrap_status_lines, flow_lane_left_label,
-    flow_lane_spans, flow_turn_usage_spans, latest_flow_action, should_display_flow_row,
-    should_show_connect_guide,
+    FLOW_ROW_CELLS, active_bootstrap_status_flow, flow_bootstrap_status_lines,
+    flow_lane_left_label, flow_lane_spans_sized, flow_turn_usage_spans, latest_flow_action,
+    should_display_flow_row, should_show_connect_guide,
+};
+use crate::tui::layout::{DashboardPreference, Panel};
+use crate::tui::layout_editor::{
+    ATTACHED_MASCOT_MIN_WIDTH, DashboardPresentation, DashboardView, draw_keys_footer,
+    draw_layout_editor_handles, draw_restore_dashboard_panel_menu,
 };
 use crate::tui::logs::MCP_URL_MASK;
 use crate::tui::logs::{LogView, localize_log_message, mask_secret_log_message, wrap_log_message};
 use crate::tui::text::{
     mcp_url_reveal_bar_segments, mcp_url_reveal_seconds, pad_right_to_cell_width,
-    terminal_cell_width, trim_line,
+    terminal_cell_width, trim_line, wrap_spans,
 };
 use crate::tui::usage_table::usage_table_lines;
 
 pub(crate) const STATUS_PANEL_HEIGHT: u16 = TUI_MASCOT_BLOCK_HEIGHT + 6;
 pub(crate) const STATUS_LABEL_WIDTH: usize = 13;
+/// The one-line status flow row cuts the call name here.
+const STATUS_CALL_CELLS: usize = 36;
 
 /// Compact "time since the last tool call" for the request telemetry line:
 /// `--` when nothing was observed yet, one decimal below 99 s, then `99+ s`.
@@ -178,6 +185,273 @@ pub(crate) fn status_browsers_line(
     Line::from(spans)
 }
 
+/// The request flow row: this computer <-> ChatGPT Web lane (the lane part)
+/// followed by the latest call and its turn usage.
+struct FlowRow {
+    lane: Vec<Span<'static>>,
+    call: Vec<Span<'static>>,
+    /// Empty while there is no turn to report on (idle placeholder).
+    usage: Vec<Span<'static>>,
+}
+
+impl FlowRow {
+    /// Everything on one line, as the status panel shows it.
+    fn line(&self) -> Line<'static> {
+        let mut spans = self.lane.clone();
+        spans.push(Span::raw("   "));
+        spans.extend(self.call.clone());
+        if !self.usage.is_empty() {
+            spans.push(Span::raw("   "));
+            spans.extend(self.usage.clone());
+        }
+        Line::from(spans)
+    }
+}
+
+/// How the two lane endpoints are written. The status row uses the full
+/// names; the Router panel degrades them (and drops the indent) so a lane of
+/// a few cells still fits the narrowest panel the layout allows.
+#[derive(Clone, Copy)]
+struct FlowLabels {
+    indent: &'static str,
+    /// Includes its trailing space.
+    left: &'static str,
+    right: &'static str,
+}
+
+impl FlowLabels {
+    fn full(language: crate::state::UiLanguage) -> Self {
+        Self {
+            indent: "    ",
+            left: flow_lane_left_label(language),
+            right: "ChatGPT Web",
+        }
+    }
+
+    /// Full names first, then Computer/Web, then PC/Web.
+    fn tiers(language: crate::state::UiLanguage) -> [Self; 3] {
+        [
+            Self::full(language),
+            Self {
+                indent: "",
+                left: language.text("Computer ", "電腦 "),
+                right: "Web",
+            },
+            Self {
+                indent: "",
+                left: "PC ",
+                right: "Web",
+            },
+        ]
+    }
+
+    /// Cells around the lane itself: indent, left label, the gap the lane
+    /// carries after it, right label.
+    fn overhead(&self) -> usize {
+        terminal_cell_width(self.indent)
+            + terminal_cell_width(self.left)
+            + 1
+            + terminal_cell_width(self.right)
+    }
+}
+
+/// The shortest lane worth drawing in the Router panel.
+const MIN_ROUTER_LANE_CELLS: usize = 6;
+
+/// The flow row at a lane width, with the call name cut to `call_cells`
+/// (the one-line status row keeps it short; the Router panel wraps instead).
+/// It lives at the foot of the status text, or
+/// in the Router panel once the layout gives the router its own panel.
+fn dashboard_flow_row(
+    app: &AppState,
+    palette: &Palette,
+    now_millis: u128,
+    visible_flow_count: u16,
+    labels: &FlowLabels,
+    lane_cells: usize,
+    call_cells: usize,
+) -> Option<FlowRow> {
+    let ui_language = app.ui_language;
+    let computer_role_style = Style::default()
+        .fg(if app.server_running {
+            palette.success_fg
+        } else {
+            palette.muted_fg
+        })
+        .add_modifier(Modifier::BOLD);
+    let chatgpt_role_style = Style::default()
+        .fg(if app.remote_connected {
+            palette.success_fg
+        } else {
+            palette.muted_fg
+        })
+        .add_modifier(Modifier::BOLD);
+    let flow_meta_style = Style::default()
+        .fg(palette.info_fg)
+        .add_modifier(Modifier::BOLD);
+    let lane_prefix = |lane: Vec<Span<'static>>| {
+        let mut spans = vec![
+            Span::styled(labels.indent, Style::default().fg(palette.muted_fg)),
+            Span::styled(labels.left, computer_role_style),
+        ];
+        spans.extend(lane);
+        spans.push(Span::styled(labels.right, chatgpt_role_style));
+        spans
+    };
+    if visible_flow_count == 0 {
+        let call_text = if app.remote_connected {
+            ui_language.text("awaiting request", "等待請求")
+        } else {
+            ui_language.text("awaiting connection", "等待連線")
+        };
+        return Some(FlowRow {
+            lane: lane_prefix(flow_lane_spans_sized(
+                false, None, palette, now_millis, lane_cells,
+            )),
+            call: vec![Span::styled(call_text, flow_meta_style)],
+            usage: Vec::new(),
+        });
+    }
+    let flow = app
+        .flows
+        .iter()
+        .find(|flow| should_display_flow_row(flow, app.remote_connected))?;
+    let latest_action = latest_flow_action(flow);
+    let call_text = trim_line(&latest_action, call_cells);
+    let closing = flow.closing_started_ms.is_some();
+    let lane_active = closing
+        || !flow.anim_queue.is_empty()
+        || (app.server_running && app.ngrok_running && app.remote_connected);
+    let call = vec![Span::styled(call_text, flow_meta_style)];
+    let usage = flow_turn_usage_spans(flow, ui_language, palette);
+    Some(FlowRow {
+        lane: lane_prefix(flow_lane_spans_sized(
+            lane_active,
+            Some(flow),
+            palette,
+            now_millis,
+            lane_cells,
+        )),
+        call,
+        usage,
+    })
+}
+
+/// The compact Router content: the lane, then the call and the turn usage
+/// wrapped to the panel width (styles kept). When the panel is too short the
+/// parts go in a fixed order of importance instead of being clipped
+/// mid-text: the lane always stays, a call that does not fit wrapped shows
+/// as one shortened line, and the usage is dropped whole.
+fn compact_router_lines(
+    row: &FlowRow,
+    labels: &FlowLabels,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let indent = terminal_cell_width(labels.indent);
+    let text_width = width.saturating_sub(indent).max(1);
+    let indented = |line: Line<'static>| {
+        let mut spans = vec![Span::raw(labels.indent)];
+        spans.extend(line.spans);
+        Line::from(spans)
+    };
+    let mut lines = vec![Line::from(row.lane.clone())];
+    let mut room = height.saturating_sub(1);
+    let call: Vec<Line<'static>> = wrap_spans(&row.call, text_width)
+        .into_iter()
+        .map(indented)
+        .collect();
+    if call.len() <= room {
+        room -= call.len();
+        lines.extend(call);
+    } else if room > 0 {
+        let style = row.call.first().map(|span| span.style).unwrap_or_default();
+        let text: String = row.call.iter().map(|span| span.content.as_ref()).collect();
+        lines.push(indented(Line::styled(trim_line(&text, text_width), style)));
+        room -= 1;
+    }
+    let usage: Vec<Line<'static>> = wrap_spans(&row.usage, text_width)
+        .into_iter()
+        .map(indented)
+        .collect();
+    if usage.len() <= room {
+        lines.extend(usage);
+    }
+    lines
+}
+
+/// The Router panel. For now it shows the flow row; the content is its own
+/// function so a richer view can replace it without touching the layout.
+fn draw_router_panel(
+    f: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    palette: &Palette,
+    now_millis: u128,
+    visible_flow_count: u16,
+) {
+    let block = Block::default()
+        .title(" Router ")
+        .borders(Borders::ALL)
+        .border_type(palette.border_type)
+        .border_style(Style::default().fg(palette.border_fg));
+    let content = block.inner(area).inner(Margin {
+        horizontal: 1,
+        vertical: 0,
+    });
+    f.render_widget(block, area);
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let width = usize::from(content.width);
+    let language = app.ui_language;
+    let full_labels = FlowLabels::full(language);
+    let Some(full) = dashboard_flow_row(
+        app,
+        palette,
+        now_millis,
+        visible_flow_count,
+        &full_labels,
+        FLOW_ROW_CELLS,
+        usize::MAX,
+    ) else {
+        return;
+    };
+    let lines = if full.line().width() <= width {
+        vec![full.line()]
+    } else {
+        // Too narrow for one line: degrade the endpoint names until a lane of
+        // at least a few cells fits, and put the call below the lane.
+        let tiers = FlowLabels::tiers(language);
+        let labels = tiers
+            .iter()
+            .find(|labels| width >= labels.overhead() + MIN_ROUTER_LANE_CELLS)
+            .unwrap_or(&tiers[2]);
+        let cells = width
+            .saturating_sub(labels.overhead())
+            .clamp(MIN_ROUTER_LANE_CELLS, FLOW_ROW_CELLS);
+        let Some(compact) = dashboard_flow_row(
+            app,
+            palette,
+            now_millis,
+            visible_flow_count,
+            labels,
+            cells,
+            usize::MAX,
+        ) else {
+            return;
+        };
+        compact_router_lines(&compact, labels, width, usize::from(content.height))
+    };
+    let height = (lines.len() as u16).min(content.height);
+    let rows = Rect {
+        y: content.y + (content.height - height) / 2,
+        height,
+        ..content
+    };
+    f.render_widget(Paragraph::new(lines), rows);
+}
+
 pub(crate) fn draw_ui(
     f: &mut Frame,
     app: &AppState,
@@ -189,8 +463,15 @@ pub(crate) fn draw_ui(
     toast: Option<(&str, (u16, u16))>,
     mcp_url_reveal_remaining: Option<Duration>,
     log_secret_revealed_until: &HashMap<u64, Instant>,
+    presentation: Option<DashboardPresentation<'_>>,
 ) {
     let palette = TUI_PALETTE;
+    let editor = presentation
+        .as_ref()
+        .and_then(|presentation| presentation.editor);
+    let saved_layout = presentation
+        .as_ref()
+        .and_then(|presentation| presentation.saved);
     let ui_language = app.ui_language;
     let area = f.area();
     let now_millis = SystemTime::now()
@@ -207,25 +488,112 @@ pub(crate) fn draw_ui(
     let show_guide = should_show_connect_guide(app, now_millis);
     let show_flow_panel = !show_guide;
     let bootstrap_status_flow = active_bootstrap_status_flow(app, now_millis);
+    // The layout preferences only apply to the dashboard itself, not to the
+    // connect guide or the MCP bootstrap screen.
+    let show_dashboard = !show_guide && bootstrap_status_flow.is_none();
     let logs_min_height = if show_guide { 3 } else { 5 };
     let max_status_height = area.height.saturating_sub(6 + logs_min_height).max(17);
     // Keep the main panel deterministic: mascot size must not drive layout.
-    let status_height = STATUS_PANEL_HEIGHT.min(max_status_height);
+    let default_status_height = STATUS_PANEL_HEIGHT.min(max_status_height);
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(status_height),
-            Constraint::Length(3),
-            Constraint::Min(logs_min_height),
-        ])
-        .split(area);
+    // The header sits on top and the keys box below the body; a classic
+    // layout moves the keys box between the status and the logs instead.
+    let frame_rows = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(0),
+        Constraint::Length(3),
+    ])
+    .split(area);
+    let body = frame_rows[1];
+    let mut view = DashboardView::place(body, show_dashboard, saved_layout, editor);
+    view.language = ui_language;
+    let requested_layout = match editor {
+        Some(editor) => editor.draft.as_ref(),
+        None => saved_layout,
+    };
+    // A tiled layout that does not fit renders classic for now; the saved
+    // preference is left alone and applies again once the terminal grows.
+    let active_preference = requested_layout.filter(|pref| {
+        show_dashboard && (!matches!(pref, DashboardPreference::Tiled(_)) || view.tiled.is_some())
+    });
+    let (header_area, status_area, keys_area, logs_area) = if view.tiled.is_some() {
+        (
+            frame_rows[0],
+            view.panel(Panel::Status).unwrap_or_default(),
+            frame_rows[2],
+            view.panel(Panel::Logs).unwrap_or_default(),
+        )
+    } else {
+        let status_height = view.classic_height.unwrap_or(default_status_height);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(status_height),
+                Constraint::Length(3),
+                Constraint::Min(logs_min_height),
+            ])
+            .split(area);
+        (chunks[0], chunks[1], chunks[2], chunks[3])
+    };
+    let router_area = view.panel(Panel::Router);
+    let detached_mascot = view.panel(Panel::Mascot);
+    let show_attached_mascot = detached_mascot.is_none()
+        && status_area.width >= ATTACHED_MASCOT_MIN_WIDTH
+        && active_preference.is_none_or(DashboardPreference::allows_attached_mascot);
+    let separate_mascot = show_attached_mascot && view.tiled.is_none();
+    let mascot_columns = |container: Rect| {
+        let width = active_preference
+            .and_then(|pref| pref.attached_mascot_width(container.width))
+            .unwrap_or(TUI_MASCOT_BLOCK_WIDTH);
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).split(container)
+    };
+    let status_columns = if separate_mascot {
+        mascot_columns(status_area)
+    } else {
+        Layout::horizontal([Constraint::Min(0)]).split(status_area)
+    };
+    let status_title = if show_guide {
+        ui_language.text(" What to do next? ", " 接下來怎麼做？ ")
+    } else if bootstrap_status_flow.is_some() {
+        ui_language.text(" MCP bootstrap ", " MCP 初始化 ")
+    } else {
+        ui_language.text(" Status ", " 狀態 ")
+    };
+    let status_block = Block::default()
+        .title(status_title)
+        .borders(Borders::ALL)
+        .border_type(palette.border_type)
+        .border_style(Style::default().fg(palette.border_fg));
+    let status_outline = status_columns[0];
+    let status_inner = status_block.inner(status_outline);
+    // The attached Binagotchy either takes its own column beside a classic
+    // status panel or sits inside the status border of a tiled one.
+    let (status_slot, attached_mascot, attached_total_width) = if separate_mascot {
+        (status_inner, Some(status_columns[1]), status_area.width)
+    } else if show_attached_mascot {
+        let inside = mascot_columns(status_inner);
+        (inside[0], Some(inside[1]), status_inner.width)
+    } else {
+        (status_inner, None, 0)
+    };
+    view.status = status_slot;
+    let status_content = status_slot.inner(if view.tiled.is_some() {
+        Margin {
+            horizontal: 1,
+            vertical: 0,
+        }
+    } else {
+        Margin {
+            horizontal: 2,
+            vertical: 1,
+        }
+    });
 
     // ── Header ── (the version label lives in the keys footer below)
     draw_tui_title(
         f,
-        chunks[0],
+        header_area,
         &palette,
         ui_language.text(
             "CatDesk - Turns ChatGPT Web into a coding agent =w=",
@@ -251,26 +619,6 @@ pub(crate) fn draw_ui(
             format!("[ EXPOSED {:>2}s ]", seconds)
         }
     });
-    let computer_role_style = Style::default()
-        .fg(if app.server_running {
-            palette.success_fg
-        } else {
-            palette.muted_fg
-        })
-        .add_modifier(Modifier::BOLD);
-    let chatgpt_role_style = Style::default()
-        .fg(if app.remote_connected {
-            palette.success_fg
-        } else {
-            palette.muted_fg
-        })
-        .add_modifier(Modifier::BOLD);
-    let flow_meta_style = Style::default()
-        .fg(palette.info_fg)
-        .add_modifier(Modifier::BOLD);
-    let lane_for = |active: bool, flow: Option<&FlowLane>| -> Vec<Span<'static>> {
-        flow_lane_spans(active, flow, &palette, now_millis)
-    };
     let status_label_style = Style::default()
         .fg(palette.primary_fg)
         .add_modifier(Modifier::BOLD);
@@ -283,8 +631,14 @@ pub(crate) fn draw_ui(
     // Use the height the layout really grants: on short terminals the fixed
     // status height is squeezed by the logs minimum, and counting the
     // nominal one would clip the PERF/HOST tail instead of dropping blanks.
-    let status_content_height = chunks[1].height.saturating_sub(4) as usize;
+    let status_content_height = usize::from(status_content.height);
     let flow_block_lines = 1;
+    // The Router panel owns the flow row once the layout gives it a panel;
+    // otherwise the row stays at the foot of the status text.
+    // Only the effective classic layout (including the temporary fallback of
+    // a tiled layout that does not fit) embeds it; a tiled layout without a
+    // Router panel shows no flow row at all.
+    let show_flow_in_status = show_flow_panel && view.tiled.is_none();
 
     let muted_style = Style::default().fg(palette.muted_fg);
     let value_style = Style::default()
@@ -299,16 +653,9 @@ pub(crate) fn draw_ui(
             })
             .add_modifier(Modifier::BOLD)
     };
-    // Width of the status text area: the status column (the mascot column
-    // takes its fixed share from 120 columns up) minus borders and margins.
-    let status_width = usize::from(
-        if area.width >= 120 {
-            area.width.saturating_sub(TUI_MASCOT_BLOCK_WIDTH)
-        } else {
-            area.width
-        }
-        .saturating_sub(2 + 4),
-    );
+    // Width of the status text area: the status column (an attached mascot
+    // takes its share beside it) minus borders and margins.
+    let status_width = usize::from(status_content.width);
     // One bounded snapshot per redraw: copy under the lock, sort on the stack.
     let perf = perf_metrics::snapshot();
 
@@ -422,7 +769,7 @@ pub(crate) fn draw_ui(
     }
     let sections = [system_section, usage_section, perf_section];
     let section_line_count: usize = sections.iter().map(Vec::len).sum();
-    let flow_reserve = if show_flow_panel { 2 } else { 0 };
+    let flow_reserve = if show_flow_in_status { 2 } else { 0 };
     let separate_sections =
         section_line_count + sections.len() - 1 + flow_reserve <= status_content_height;
     let mut status_lines: Vec<Line> = Vec::with_capacity(section_line_count + sections.len());
@@ -433,54 +780,27 @@ pub(crate) fn draw_ui(
         status_lines.extend(section);
     }
 
-    let visible_flow_slots = if show_flow_panel {
+    let flow_row = dashboard_flow_row(
+        app,
+        &palette,
+        now_millis,
+        visible_flow_count,
+        &FlowLabels::full(ui_language),
+        FLOW_ROW_CELLS,
+        STATUS_CALL_CELLS,
+    );
+    let visible_flow_slots = if show_flow_in_status {
         status_content_height.saturating_sub(status_lines.len() + 1) / flow_block_lines.max(1)
     } else {
         0
     };
 
-    if show_flow_panel && visible_flow_slots > 0 {
+    // Screen row where the flow block starts, for the classic layout editor.
+    let mut classic_router_start = None;
+    if show_flow_in_status && visible_flow_slots > 0 {
+        classic_router_start = Some(status_content.y.saturating_add(status_lines.len() as u16));
         status_lines.push(Line::from(""));
-        if visible_flow_count == 0 {
-            let call_text = if app.remote_connected {
-                ui_language.text("awaiting request", "等待請求")
-            } else {
-                ui_language.text("awaiting connection", "等待連線")
-            };
-            let lane = lane_for(false, None);
-            let mut row = vec![
-                Span::styled("    ", Style::default().fg(palette.muted_fg)),
-                Span::styled(flow_lane_left_label(ui_language), computer_role_style),
-            ];
-            row.extend(lane);
-            row.push(Span::styled("ChatGPT Web", chatgpt_role_style));
-            row.push(Span::raw("   "));
-            row.push(Span::styled(call_text, flow_meta_style));
-            status_lines.push(Line::from(row));
-        } else if let Some(flow) = app
-            .flows
-            .iter()
-            .find(|flow| should_display_flow_row(flow, app.remote_connected))
-        {
-            let latest_action = latest_flow_action(flow);
-            let call_text = trim_line(&latest_action, 36);
-            let closing = flow.closing_started_ms.is_some();
-            let lane_active = closing
-                || !flow.anim_queue.is_empty()
-                || (app.server_running && app.ngrok_running && app.remote_connected);
-            let lane = lane_for(lane_active, Some(flow));
-            let mut row = vec![
-                Span::styled("    ", Style::default().fg(palette.muted_fg)),
-                Span::styled(flow_lane_left_label(ui_language), computer_role_style),
-            ];
-            row.extend(lane);
-            row.push(Span::styled("ChatGPT Web", chatgpt_role_style));
-            row.push(Span::raw("   "));
-            row.push(Span::styled(call_text, flow_meta_style));
-            row.push(Span::raw("   "));
-            row.extend(flow_turn_usage_spans(flow, ui_language, &palette));
-            status_lines.push(Line::from(row));
-        }
+        status_lines.extend(flow_row.map(|row| row.line()));
     }
 
     if let Some(flow) = bootstrap_status_flow {
@@ -667,173 +987,190 @@ pub(crate) fn draw_ui(
         status_lines = guide_lines;
     }
 
-    let show_mascot = area.width >= 120;
-    let status_columns = if show_mascot {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Min(0),
-                Constraint::Length(TUI_MASCOT_BLOCK_WIDTH),
-            ])
-            .split(chunks[1])
-    } else {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(0)])
-            .split(chunks[1])
-    };
-    let status_title = if show_guide {
-        ui_language.text(" What to do next? ", " 接下來怎麼做？ ")
-    } else if bootstrap_status_flow.is_some() {
-        ui_language.text(" MCP bootstrap ", " MCP 初始化 ")
-    } else {
-        ui_language.text(" Status ", " 狀態 ")
-    };
-    let status_block = Block::default()
-        .title(status_title)
-        .borders(Borders::ALL)
-        .border_type(palette.border_type)
-        .border_style(Style::default().fg(palette.border_fg));
-    let status_inner = status_block.inner(status_columns[0]);
-    f.render_widget(status_block, status_columns[0]);
-    if show_mascot {
+    f.render_widget(status_block, status_outline);
+    if let Some(mascot_area) = detached_mascot.or(attached_mascot) {
         let mascot_block = Block::default()
             .title(" Binagotchy ")
             .borders(Borders::ALL)
             .border_type(palette.border_type)
             .border_style(Style::default().fg(palette.border_fg));
-        let mascot_inner = mascot_block.inner(status_columns[1]);
-        f.render_widget(mascot_block, status_columns[1]);
-        let mascot = Paragraph::new(render_tui_lines(
+        let mascot_inner = mascot_block.inner(mascot_area);
+        f.render_widget(mascot_block, mascot_area);
+        // Shrinks to fit a small panel, never scales up past the art itself.
+        let mascot = Paragraph::new(render_tui_lines_fitting(
             app.mascot.current_tui_frame(now_millis),
+            mascot_inner.width,
             mascot_inner.height,
         ))
         .alignment(Alignment::Center);
         f.render_widget(mascot, mascot_inner);
+        view.mascot_rendered = mascot_inner.width > 0 && mascot_inner.height > 0;
     }
 
-    let status_content = status_inner.inner(Margin {
-        horizontal: 2,
-        vertical: 1,
-    });
+    view.set_classic_handles(status_outline, logs_area, classic_router_start);
+    if editor.is_some()
+        && show_dashboard
+        && let Some(area) = attached_mascot
+    {
+        view.set_attached_mascot_handle(area, attached_total_width);
+    }
     let status = if show_guide || bootstrap_status_flow.is_some() {
         Paragraph::new(status_lines).wrap(Wrap { trim: false })
     } else {
         Paragraph::new(status_lines)
     };
     f.render_widget(status, status_content);
-
-    // ── Keys ──
-    let key_spans = vec![
-        Span::styled("  [q]", Style::default().fg(palette.danger_fg)),
-        Span::raw(ui_language.text(" Quit  ", " 離開  ")),
-        Span::styled("[Up/Down/Wheel]", Style::default().fg(palette.key_fg)),
-        Span::raw(ui_language.text(" Scroll  ", " 捲動  ")),
-        Span::styled("[End]", Style::default().fg(palette.key_fg)),
-        Span::raw(ui_language.text(" Latest  ", " 最新  ")),
-        Span::styled("[e]", Style::default().fg(palette.key_fg)),
-        Span::raw(ui_language.text(" Export logs  ", " 匯出紀錄  ")),
-        // One short label for both states keeps the bar within 80 columns.
-        Span::styled("[u]", Style::default().fg(palette.key_fg)),
-        Span::raw(ui_language.text(" History", " 用量歷史")),
-    ];
-    let keys_line = Line::from(key_spans);
-    let keys_width = keys_line.width();
-    let keys = Paragraph::new(keys_line).block(
-        Block::default()
-            .title(ui_language.text(" Keys ", " 按鍵 "))
-            .borders(Borders::ALL)
-            .border_type(palette.border_type)
-            .border_style(Style::default().fg(palette.border_fg)),
-    );
-    f.render_widget(keys, chunks[2]);
-    let keys_inner = Rect::new(
-        chunks[2].x + 1,
-        chunks[2].y + 1,
-        chunks[2].width.saturating_sub(2),
-        chunks[2].height.saturating_sub(2).min(1),
-    );
-    // Mirror the two-cell left padding of the shortcut text on the right.
-    let keys_row = Rect {
-        width: keys_inner.width.saturating_sub(2),
-        ..keys_inner
-    };
-    draw_footer_version(f, keys_row, &palette, keys_width + 1);
-
-    // ── Logs ──
-    const LOG_PREFIX_WIDTH: usize = 16;
-    let log_content_width = chunks[3].width.saturating_sub(2) as usize;
-    let message_width = log_content_width.saturating_sub(LOG_PREFIX_WIDTH).max(1);
-    let mut log_rows: Vec<(u64, ListItem<'static>)> = Vec::new();
-    for entry in &app.logs {
-        let color = match entry.level {
-            "ERROR" => palette.danger_fg,
-            "WARN" => palette.warning_fg,
-            _ => palette.muted_fg,
-        };
-        let message = mask_secret_log_message(
-            &entry.message,
-            log_secret_revealed_until.contains_key(&entry.id),
-        );
-        let message = localize_log_message(&message, ui_language);
-        let wrapped = wrap_log_message(&message, message_width);
-        for (index, line) in wrapped.into_iter().enumerate() {
-            let item = if index == 0 {
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!(" {} ", entry.time),
-                        Style::default().fg(palette.muted_fg),
-                    ),
-                    Span::styled(format!("{:5} ", entry.level), Style::default().fg(color)),
-                    Span::styled(line, Style::default().fg(palette.primary_fg)),
-                ]))
-            } else {
-                ListItem::new(Line::from(vec![
-                    Span::raw(" ".repeat(LOG_PREFIX_WIDTH)),
-                    Span::styled(line, Style::default().fg(palette.primary_fg)),
-                ]))
-            };
-            log_rows.push((entry.id, item));
-        }
+    if let Some(area) = router_area {
+        draw_router_panel(f, area, app, &palette, now_millis, visible_flow_count);
     }
 
-    let visible_height = chunks[3].height.saturating_sub(2) as usize;
-    let total = log_rows.len();
-    let max_scroll = total.saturating_sub(visible_height);
-    let effective_scroll = if log_follow_tail {
-        max_scroll
+    // ── Logs ──
+    if logs_area.width == 0 || logs_area.height == 0 {
+        *log_view = None;
     } else {
-        log_scroll.min(max_scroll)
-    };
-    let visible_log_ids = log_rows
-        .iter()
-        .skip(effective_scroll)
-        .take(visible_height)
-        .map(|(log_id, _)| *log_id)
-        .collect();
-    *log_view = Some(LogView {
-        max_scroll,
-        effective_scroll,
-        area: chunks[3],
-        visible_log_ids,
-    });
-    let visible_items: Vec<ListItem> = log_rows
-        .into_iter()
-        .skip(effective_scroll)
-        .take(visible_height)
-        .map(|(_, item)| item)
-        .collect();
-    let logs = List::new(visible_items).block(
-        Block::default()
-            .title(ui_language.text(" Logs ", " 紀錄 "))
-            .borders(Borders::ALL)
-            .border_type(palette.border_type)
-            .border_style(Style::default().fg(palette.border_fg)),
-    );
-    f.render_widget(logs, chunks[3]);
+        const LOG_PREFIX_WIDTH: usize = 16;
+        let log_content_width = logs_area.width.saturating_sub(2) as usize;
+        let message_width = log_content_width.saturating_sub(LOG_PREFIX_WIDTH).max(1);
+        let mut log_rows: Vec<(u64, ListItem<'static>)> = Vec::new();
+        for entry in &app.logs {
+            let color = match entry.level {
+                "ERROR" => palette.danger_fg,
+                "WARN" => palette.warning_fg,
+                _ => palette.muted_fg,
+            };
+            let message = mask_secret_log_message(
+                &entry.message,
+                log_secret_revealed_until.contains_key(&entry.id),
+            );
+            let message = localize_log_message(&message, ui_language);
+            let wrapped = wrap_log_message(&message, message_width);
+            for (index, line) in wrapped.into_iter().enumerate() {
+                let item = if index == 0 {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!(" {} ", entry.time),
+                            Style::default().fg(palette.muted_fg),
+                        ),
+                        Span::styled(format!("{:5} ", entry.level), Style::default().fg(color)),
+                        Span::styled(line, Style::default().fg(palette.primary_fg)),
+                    ]))
+                } else {
+                    ListItem::new(Line::from(vec![
+                        Span::raw(" ".repeat(LOG_PREFIX_WIDTH)),
+                        Span::styled(line, Style::default().fg(palette.primary_fg)),
+                    ]))
+                };
+                log_rows.push((entry.id, item));
+            }
+        }
+
+        let visible_height = logs_area.height.saturating_sub(2) as usize;
+        let total = log_rows.len();
+        let max_scroll = total.saturating_sub(visible_height);
+        let effective_scroll = if log_follow_tail {
+            max_scroll
+        } else {
+            log_scroll.min(max_scroll)
+        };
+        let visible_log_ids = log_rows
+            .iter()
+            .skip(effective_scroll)
+            .take(visible_height)
+            .map(|(log_id, _)| *log_id)
+            .collect();
+        *log_view = Some(LogView {
+            max_scroll,
+            effective_scroll,
+            area: logs_area,
+            visible_log_ids,
+        });
+        let visible_items: Vec<ListItem> = log_rows
+            .into_iter()
+            .skip(effective_scroll)
+            .take(visible_height)
+            .map(|(_, item)| item)
+            .collect();
+        let logs = List::new(visible_items).block(
+            Block::default()
+                .title(ui_language.text(" Logs ", " 紀錄 "))
+                .borders(Borders::ALL)
+                .border_type(palette.border_type)
+                .border_style(Style::default().fg(palette.border_fg)),
+        );
+        f.render_widget(logs, logs_area);
+    }
+
+    // ── Layout editor handles, keys box, restore menu ──
+    if let Some(editor) = editor {
+        draw_layout_editor_handles(f, &view, editor, ui_language, Instant::now());
+    }
+    draw_keys_footer(f, keys_area, &palette, ui_language, &view, editor);
+    if let Some(editor) = editor {
+        draw_restore_dashboard_panel_menu(f, editor, ui_language);
+    }
+    if let Some(presentation) = presentation {
+        *presentation.view = view;
+    }
 
     // ── Floating toast (top-most layer) ──
     if let Some((msg, pos)) = toast {
         render_toast(f, palette, msg, pos);
+    }
+}
+
+#[cfg(test)]
+mod router_tests {
+    use super::{FlowLabels, FlowRow, compact_router_lines};
+    use ratatui::text::Span;
+
+    fn row(call: &str, usage: &str) -> FlowRow {
+        FlowRow {
+            lane: vec![Span::raw("PC ────── Web")],
+            call: vec![Span::raw(call.to_string())],
+            usage: if usage.is_empty() {
+                Vec::new()
+            } else {
+                vec![Span::raw(usage.to_string())]
+            },
+        }
+    }
+
+    fn texts(lines: &[ratatui::text::Line<'static>]) -> Vec<String> {
+        lines.iter().map(|line| line.to_string()).collect()
+    }
+
+    #[test]
+    fn compact_router_drops_parts_in_priority_order_instead_of_clipping() {
+        let labels = FlowLabels::tiers(crate::state::UiLanguage::English)[1];
+        let row = row(
+            "search_workspace_files_for_symbols",
+            "↓REQ 1.2K ↑RES 56.8K $0.05",
+        );
+        // Plenty of room: lane, the wrapped call (two lines at 25 cells), usage.
+        let all = texts(&compact_router_lines(&row, &labels, 25, 8));
+        assert_eq!(all[0], "PC ────── Web");
+        assert!(
+            all[1..]
+                .join("")
+                .replace(' ', "")
+                .contains("search_workspace_files_for_symbols")
+        );
+        assert!(all.join(" ").contains("↓REQ 1.2K ↑RES 56.8K"), "{all:?}");
+        assert!(all.join(" ").contains("$0.05"), "{all:?}");
+        // One row short of everything: the usage goes, the call stays whole.
+        let no_usage = texts(&compact_router_lines(&row, &labels, 25, 3));
+        assert_eq!(no_usage.len(), 3, "{no_usage:?}");
+        assert!(!no_usage.join(" ").contains("REQ"), "{no_usage:?}");
+        assert!(
+            no_usage[1..]
+                .join("")
+                .contains("search_workspace_files_for_symbols")
+        );
+        // Not even room for the wrapped call: one shortened line, no usage.
+        let short = texts(&compact_router_lines(&row, &labels, 25, 2));
+        assert_eq!(short.len(), 2, "{short:?}");
+        assert!(short[1].ends_with("..."), "{short:?}");
+        // Lane only.
+        assert_eq!(compact_router_lines(&row, &labels, 25, 1).len(), 1);
     }
 }

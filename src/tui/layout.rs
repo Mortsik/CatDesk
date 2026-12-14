@@ -2,9 +2,8 @@
 //! logs, mascot) laid out on a 10000-based ratio scale, plus the persisted
 //! preference format. Pure geometry; no drawing and no I/O.
 //!
-//! The editor UI and the dashboard wiring come in the next phase, so items
-//! that nothing calls yet are allowed to be dead for now.
-#![allow(dead_code)] // wiring into the dashboard comes in the next phase
+//! The dashboard (draw_ui) renders through this geometry and the layout
+//! editor (layout_editor.rs) edits it.
 
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
@@ -178,8 +177,12 @@ impl DashboardPreference {
             Self::Tiled(layout) => [Panel::Status, Panel::Router, Panel::Logs, Panel::Mascot]
                 .into_iter()
                 .filter(|&panel| {
+                    // Without a Status to attach to the mascot cannot show up
+                    // by itself, so it is restorable as its own pane.
                     !layout.contains_panel(panel)
-                        && (panel != Panel::Mascot || layout.mascot_hidden)
+                        && (panel != Panel::Mascot
+                            || layout.mascot_hidden
+                            || !layout.contains_panel(Panel::Status))
                 })
                 .collect(),
             Self::Classic {
@@ -1158,7 +1161,8 @@ mod tests {
         assert!(!layout.remove_panel(Panel::Logs));
         assert_eq!(
             DashboardPreference::Tiled(layout.clone()).hidden_panels(),
-            vec![Panel::Status, Panel::Router]
+            // With no Status to attach to, the mascot is restorable on its own.
+            vec![Panel::Status, Panel::Router, Panel::Mascot]
         );
         let saved = layout.clone();
         assert!(!layout.restore_panel(Panel::Router, Rect::new(0, 0, 20, 8)));

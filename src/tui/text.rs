@@ -1,3 +1,5 @@
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -9,6 +11,71 @@ pub(crate) const PRICE_DISPLAY_DECIMALS: usize = 6;
 
 pub(crate) fn terminal_cell_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
+}
+
+/// Word-wrap styled spans to `width` cells, keeping every character and its
+/// style. Words are separated by spaces (a run of spaces becomes one); a word
+/// wider than the width is split by cells rather than cut off.
+pub(crate) fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Line<'static>> {
+    type Styled = Vec<(char, Style)>;
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut words: Vec<Styled> = vec![Vec::new()];
+    for span in spans {
+        for ch in span.content.chars() {
+            if ch == ' ' {
+                if words.last().is_some_and(|word| !word.is_empty()) {
+                    words.push(Vec::new());
+                }
+            } else if let Some(word) = words.last_mut() {
+                word.push((ch, span.style));
+            }
+        }
+    }
+    let cells = |text: &[(char, Style)]| -> usize {
+        text.iter().map(|(ch, _)| ch.width().unwrap_or(0)).sum()
+    };
+    let mut lines: Vec<Styled> = Vec::new();
+    let mut current: Styled = Vec::new();
+    for word in words.into_iter().filter(|word| !word.is_empty()) {
+        if !current.is_empty() && cells(&current) + 1 + cells(&word) <= width {
+            current.push((' ', Style::default()));
+            current.extend(word);
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        for (ch, style) in word {
+            if cells(&current) + ch.width().unwrap_or(0) > width && !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            current.push((ch, style));
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut run = String::new();
+            let mut run_style = Style::default();
+            for (ch, style) in line {
+                if !run.is_empty() && style != run_style {
+                    spans.push(Span::styled(std::mem::take(&mut run), run_style));
+                }
+                run_style = style;
+                run.push(ch);
+            }
+            if !run.is_empty() {
+                spans.push(Span::styled(run, run_style));
+            }
+            Line::from(spans)
+        })
+        .collect()
 }
 
 pub(crate) fn pad_right_to_cell_width(text: &str, width: usize) -> String {
@@ -175,4 +242,46 @@ pub(crate) fn session_cost_rates(cost_usd: f64, elapsed: Duration) -> (f64, f64)
     }
     let cost_per_min_usd = cost_usd * 60.0 / elapsed_secs;
     (cost_per_min_usd, cost_per_min_usd * 60.0)
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrap_spans;
+    use ratatui::style::{Color, Style};
+    use ratatui::text::Span;
+
+    fn plain(lines: &[ratatui::text::Line<'static>]) -> Vec<String> {
+        lines.iter().map(|line| line.to_string()).collect()
+    }
+
+    #[test]
+    fn wraps_at_word_boundaries_and_keeps_styles() {
+        let red = Style::default().fg(Color::Red);
+        let blue = Style::default().fg(Color::Blue);
+        let spans = vec![
+            Span::styled("↓REQ", red),
+            Span::raw(" "),
+            Span::styled("1.2K", blue),
+            Span::raw(" "),
+            Span::styled("$", red),
+            Span::styled("0.05", blue),
+        ];
+        let lines = wrap_spans(&spans, 9);
+        assert_eq!(plain(&lines), ["↓REQ 1.2K", "$0.05"]);
+        assert_eq!(lines[0].spans[0].style, red);
+        assert_eq!(lines[0].spans[2].style, blue);
+        // "$" and the price stay together; each keeps its own style.
+        assert_eq!(lines[1].spans[0].style, red);
+        assert_eq!(lines[1].spans[1].style, blue);
+    }
+
+    #[test]
+    fn splits_a_word_wider_than_the_width_without_dropping_text() {
+        let lines = wrap_spans(&[Span::raw("abcdefghij")], 4);
+        assert_eq!(plain(&lines), ["abcd", "efgh", "ij"]);
+        // Wide glyphs count two cells and are never cut in half.
+        let lines = wrap_spans(&[Span::raw("你的電腦好")], 5);
+        assert_eq!(plain(&lines), ["你的", "電腦", "好"]);
+        assert!(wrap_spans(&[Span::raw("x")], 0).is_empty());
+    }
 }

@@ -55,7 +55,7 @@ use ratatui::{
 };
 use state::{
     AppState, Mode, ServerUiEvent, SharedState, UiLanguage, load_macos_terminal_profile,
-    save_macos_terminal_profile, user_home_dir,
+    save_dashboard_layout_at_path, save_macos_terminal_profile, user_home_dir,
 };
 use std::collections::HashMap;
 use std::io::{Write, stdout};
@@ -65,6 +65,11 @@ use tokio::sync::{
     Mutex,
     mpsc::{Receiver, Sender, channel},
 };
+use tui::input::{
+    LogScrollInput, StatusRowAction, apply_log_scroll, classify_status_row, status_click_line,
+};
+use tui::layout::DashboardPreference;
+use tui::layout_editor::{DashboardEditor, DashboardPresentation, DashboardView, EditorKey};
 use tui::{
     LogView, Selection, build_animation_snapshot, centered_rect, clipboard_copy, draw_mode_select,
     draw_ui, export_logs, extract_from_screen, find_available_remote_debug_port,
@@ -82,6 +87,34 @@ const MCP_URL_REVEAL_DURATION: Duration = Duration::from_secs(10);
 
 fn redraw_due(dirty: bool, elapsed: Duration, interval: Option<Duration>) -> bool {
     dirty || interval.is_some_and(|interval| elapsed >= interval)
+}
+
+/// How soon the dashboard must redraw next. The mascot animation only
+/// counts when a mascot was actually drawn in the last frame (attached or a
+/// detached panel, at any terminal width).
+fn dashboard_redraw_interval(
+    has_flow_animation: bool,
+    mascot_rendered: bool,
+    mascot_frame_count: usize,
+    mascot_frame_ms: u64,
+    timed_overlay_active: bool,
+    title_hint_pulsing: bool,
+) -> Duration {
+    let interval = if has_flow_animation {
+        UI_POLL_INTERVAL
+    } else if mascot_rendered && mascot_frame_count > 1 {
+        Duration::from_millis(mascot_frame_ms.max(1))
+    } else if timed_overlay_active || title_hint_pulsing {
+        UI_TIMED_REDRAW_INTERVAL
+    } else {
+        UI_IDLE_REDRAW_INTERVAL
+    };
+    if title_hint_pulsing {
+        // The editor's title brackets pulse; never slower than that.
+        interval.min(UI_TIMED_REDRAW_INTERVAL)
+    } else {
+        interval
+    }
 }
 const NGROK_SETUP_URL: &str = "https://dashboard.ngrok.com/get-started/setup";
 const CHATGPT_CONNECTOR_SETTINGS_URL: &str = "https://chatgpt.com/apps#settings/Connectors";
@@ -805,8 +838,6 @@ async fn run_tui(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut log_scroll: usize = 0;
     let mut log_follow_tail = true;
-    let mut last_log_max_scroll: usize = 0;
-    let mut last_log_effective_scroll: usize = 0;
     let mut last_log_view: Option<LogView> = None;
     let mut selection = Selection::new();
     // (message, position (col, row), created_at)
@@ -827,7 +858,15 @@ async fn run_tui(
     let mut last_draw = Instant::now()
         .checked_sub(UI_IDLE_REDRAW_INTERVAL)
         .unwrap_or_else(Instant::now);
-    let mut last_frame_width = 0u16;
+    let mut mascot_rendered = false;
+    let (mut saved_dashboard_layout, dashboard_config_path) = {
+        let app = state.lock().await;
+        (app.saved_dashboard_layout(), app.config_path())
+    };
+    // A saved docked layout already means the user has used a title handle.
+    let mut title_drag_seen = matches!(saved_dashboard_layout, Some(DashboardPreference::Tiled(_)));
+    let mut dashboard_editor: Option<DashboardEditor> = None;
+    let mut dashboard_view = DashboardView::default();
 
     loop {
         if last_live_telemetry_refresh.elapsed() >= LIVE_TELEMETRY_REFRESH_INTERVAL {
@@ -895,15 +934,18 @@ async fn run_tui(
             let timed_overlay_active = reveal_remaining.is_some()
                 || !log_secret_revealed_until.is_empty()
                 || toast_ref.is_some();
-            let redraw_interval = if has_flow_animation {
-                UI_POLL_INTERVAL
-            } else if last_frame_width >= 120 && app.mascot.tui_frames.len() > 1 {
-                Duration::from_millis(app.mascot.frame_ms.max(1))
-            } else if timed_overlay_active {
-                UI_TIMED_REDRAW_INTERVAL
-            } else {
-                UI_IDLE_REDRAW_INTERVAL
-            };
+            // The editor's title brackets pulse until the first title drag.
+            let title_hint_pulsing = dashboard_editor
+                .as_ref()
+                .is_some_and(|editor| editor.title_hint_started_at.is_some());
+            let redraw_interval = dashboard_redraw_interval(
+                has_flow_animation,
+                mascot_rendered,
+                app.mascot.tui_frames.len(),
+                app.mascot.frame_ms,
+                timed_overlay_active,
+                title_hint_pulsing,
+            );
 
             if redraw_due(redraw_dirty, last_draw.elapsed(), Some(redraw_interval)) {
                 let mut new_lines: Vec<String> = Vec::new();
@@ -920,6 +962,11 @@ async fn run_tui(
                         toast_ref,
                         reveal_remaining,
                         &log_secret_revealed_until,
+                        Some(DashboardPresentation {
+                            saved: saved_dashboard_layout.as_ref(),
+                            editor: dashboard_editor.as_ref(),
+                            view: &mut dashboard_view,
+                        }),
                     );
 
                     if let Some(((c0, r0), (c1, r1))) = selection.range() {
@@ -951,7 +998,7 @@ async fn run_tui(
                     }
 
                     let area = f.area();
-                    last_frame_width = area.width;
+                    mascot_rendered = dashboard_view.mascot_rendered;
                     let buf = f.buffer_mut();
                     for row in 0..area.height {
                         let mut line = String::new();
@@ -961,14 +1008,14 @@ async fn run_tui(
                         new_lines.push(line);
                     }
                 })?;
-                if let Some(log_view) = latest_log_view {
-                    last_log_max_scroll = log_view.max_scroll;
-                    last_log_effective_scroll = log_view.effective_scroll;
-                    last_log_view = Some(log_view);
-                    if !log_follow_tail && log_scroll > last_log_max_scroll {
-                        log_scroll = last_log_max_scroll;
+                // A layout without a logs panel leaves nothing to scroll or click:
+                // the scroll keys and wheel are ignored while it is hidden.
+                if let Some(log_view) = latest_log_view.as_ref() {
+                    if !log_follow_tail && log_scroll > log_view.max_scroll {
+                        log_scroll = log_view.max_scroll;
                     }
                 }
+                last_log_view = latest_log_view;
                 screen_lines = new_lines;
                 let snapshots = build_animation_snapshot(&app);
                 if !snapshots.is_empty() {
@@ -990,10 +1037,66 @@ async fn run_tui(
                         continue;
                     }
                     selection.clear();
+                    if let Some(editor) = dashboard_editor.as_mut() {
+                        // The layout editor owns the keyboard; Ctrl+C still quits.
+                        if key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL)
+                        {
+                            break;
+                        }
+                        match editor.key(&dashboard_view, key.code, saved_dashboard_layout.as_ref())
+                        {
+                            EditorKey::Handled => {}
+                            EditorKey::Close => dashboard_editor = None,
+                            EditorKey::CannotRestore => {
+                                toast = Some((
+                                    current_ui_language.text(
+                                        "Enlarge the terminal to add this panel",
+                                        "請放大終端視窗再加回這個面板",
+                                    ),
+                                    (2, 2),
+                                    Instant::now(),
+                                ));
+                            }
+                            EditorKey::Save(draft) => {
+                                let for_disk = draft.clone();
+                                let config_path = dashboard_config_path.clone();
+                                let result = tokio::task::spawn_blocking(move || {
+                                    save_dashboard_layout_at_path(&config_path, for_disk)
+                                })
+                                .await
+                                .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+                                let message = match result {
+                                    Ok(()) => {
+                                        saved_dashboard_layout = draft;
+                                        dashboard_editor = None;
+                                        current_ui_language.text("Layout saved", "版面已儲存")
+                                    }
+                                    Err(error) => {
+                                        state.lock().await.log(
+                                            "ERROR",
+                                            format!("Failed to save dashboard layout: {error}"),
+                                        );
+                                        current_ui_language
+                                            .text("Could not save layout", "無法儲存版面")
+                                    }
+                                };
+                                toast = Some((message, (2, 2), Instant::now()));
+                            }
+                        }
+                        continue;
+                    }
                     match key.code {
                         KeyCode::Char('q') => break,
                         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             break;
+                        }
+                        KeyCode::Char('l' | 'L') if dashboard_view.available => {
+                            dashboard_editor = Some(DashboardEditor::open(
+                                saved_dashboard_layout.as_ref(),
+                                title_drag_seen,
+                                Instant::now(),
+                            ));
                         }
                         KeyCode::Char('u') => {
                             let mut app = state.lock().await;
@@ -1028,27 +1131,28 @@ async fn run_tui(
                                 }
                             }
                         }
-                        KeyCode::Up => {
-                            if log_follow_tail {
-                                log_follow_tail = false;
-                                log_scroll = last_log_effective_scroll.saturating_sub(1);
-                            } else {
-                                log_scroll = log_scroll.saturating_sub(1);
+                        KeyCode::Up | KeyCode::Down | KeyCode::End => {
+                            if let Some(input) = LogScrollInput::from_key(key.code) {
+                                apply_log_scroll(
+                                    input,
+                                    last_log_view.as_ref(),
+                                    &mut log_scroll,
+                                    &mut log_follow_tail,
+                                );
                             }
-                        }
-                        KeyCode::Down => {
-                            if !log_follow_tail {
-                                log_scroll = (log_scroll + 1).min(last_log_max_scroll);
-                                if log_scroll >= last_log_max_scroll {
-                                    log_follow_tail = true;
-                                }
-                            }
-                        }
-                        KeyCode::End => {
-                            log_follow_tail = true;
-                            log_scroll = last_log_max_scroll;
                         }
                         _ => {}
+                    }
+                }
+                Event::Mouse(mouse) if dashboard_editor.is_some() => {
+                    if let Some(editor) = dashboard_editor.as_mut() {
+                        title_drag_seen |= editor.mouse(&dashboard_view, mouse);
+                    }
+                }
+                Event::Resize(_, _) => {
+                    // The next frame re-places every panel; a half-made drag is stale.
+                    if let Some(editor) = dashboard_editor.as_mut() {
+                        editor.cancel_drag();
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
@@ -1084,7 +1188,14 @@ async fn run_tui(
                                 } else {
                                     let row = start.1 as usize;
                                     if row < screen_lines.len() {
-                                        let line = &screen_lines[row];
+                                        // Only the status panel holds click-to-reveal rows.
+                                        let status = dashboard_view.status;
+                                        let line = status_click_line(
+                                            status,
+                                            &screen_lines,
+                                            mouse.column,
+                                            mouse.row,
+                                        );
                                         let clicked_log = last_log_view.as_ref().and_then(|view| {
                                             view.log_id_at(mouse.column, mouse.row)
                                         });
@@ -1138,58 +1249,45 @@ async fn run_tui(
                                                 ));
                                                 None
                                             }
-                                        } else if line.contains("chatgpt.com/apps") {
-                                            Some(CHATGPT_CONNECTOR_SETTINGS_URL.to_string())
-                                        } else if let Some(ref url) = last_mcp_url {
-                                            let prefix = &url[..url.len().min(30)];
-                                            if line.contains("MCP Server URL")
-                                                || line.contains("MCP 伺服器 URL")
-                                                || line.contains(prefix)
-                                            {
-                                                let revealed = mcp_url_revealed_until
-                                                    .and_then(|deadline| {
-                                                        deadline
-                                                            .checked_duration_since(Instant::now())
-                                                    })
-                                                    .is_some();
-                                                if revealed {
-                                                    Some(url.clone())
-                                                } else {
-                                                    let now = Instant::now();
-                                                    mcp_url_revealed_until =
-                                                        Some(now + MCP_URL_REVEAL_DURATION);
-                                                    toast = Some((
-                                                        current_ui_language.text(
-                                                            "URL revealed for 10s",
-                                                            "URL 顯示 10 秒",
-                                                        ),
-                                                        (mouse.column, mouse.row),
-                                                        now,
-                                                    ));
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
                                         } else {
-                                            None
-                                        }
-                                        .or_else(|| {
-                                            if line.contains("\u{2502}") {
-                                                if line.contains("Name") || line.contains("名稱")
-                                                {
-                                                    Some("CatDesk".to_string())
-                                                } else if line.contains("Authentication")
-                                                    || line.contains("驗證方式")
-                                                {
-                                                    Some("None".to_string())
-                                                } else {
-                                                    None
+                                            match classify_status_row(
+                                                &line,
+                                                last_mcp_url.as_deref(),
+                                            ) {
+                                                Some(StatusRowAction::OpenConnectorSettings) => {
+                                                    Some(CHATGPT_CONNECTOR_SETTINGS_URL.to_string())
                                                 }
-                                            } else {
-                                                None
+                                                Some(StatusRowAction::RevealMcpUrl) => {
+                                                    let revealed = mcp_url_revealed_until
+                                                        .and_then(|deadline| {
+                                                            deadline.checked_duration_since(
+                                                                Instant::now(),
+                                                            )
+                                                        })
+                                                        .is_some();
+                                                    if revealed {
+                                                        last_mcp_url.clone()
+                                                    } else {
+                                                        let now = Instant::now();
+                                                        mcp_url_revealed_until =
+                                                            Some(now + MCP_URL_REVEAL_DURATION);
+                                                        toast = Some((
+                                                            current_ui_language.text(
+                                                                "URL revealed for 10s",
+                                                                "URL 顯示 10 秒",
+                                                            ),
+                                                            (mouse.column, mouse.row),
+                                                            now,
+                                                        ));
+                                                        None
+                                                    }
+                                                }
+                                                Some(StatusRowAction::Copy(text)) => {
+                                                    Some(text.to_string())
+                                                }
+                                                None => None,
                                             }
-                                        });
+                                        };
                                         if let Some(text) = copy_value {
                                             let message = if clipboard_copy(&text) {
                                                 current_ui_language.text("Copied!", "已複製！")
@@ -1207,20 +1305,14 @@ async fn run_tui(
                             }
                         }
                     }
-                    MouseEventKind::ScrollUp => {
-                        if log_follow_tail {
-                            log_follow_tail = false;
-                            log_scroll = last_log_effective_scroll.saturating_sub(1);
-                        } else {
-                            log_scroll = log_scroll.saturating_sub(1);
-                        }
-                    }
-                    MouseEventKind::ScrollDown => {
-                        if !log_follow_tail {
-                            log_scroll = (log_scroll + 1).min(last_log_max_scroll);
-                            if log_scroll >= last_log_max_scroll {
-                                log_follow_tail = true;
-                            }
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        if let Some(input) = LogScrollInput::from_mouse(mouse.kind) {
+                            apply_log_scroll(
+                                input,
+                                last_log_view.as_ref(),
+                                &mut log_scroll,
+                                &mut log_follow_tail,
+                            );
                         }
                     }
                     _ => {}

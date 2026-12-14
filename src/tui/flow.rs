@@ -73,7 +73,17 @@ pub(crate) fn flow_lane_spans(
     palette: &Palette,
     now_millis: u128,
 ) -> Vec<Span<'static>> {
-    const CELLS: usize = FLOW_ROW_CELLS;
+    flow_lane_spans_sized(active, flow, palette, now_millis, FLOW_ROW_CELLS)
+}
+
+/// The lane at an explicit width, for panels narrower than the status row.
+pub(crate) fn flow_lane_spans_sized(
+    active: bool,
+    flow: Option<&FlowLane>,
+    palette: &Palette,
+    now_millis: u128,
+    cells: usize,
+) -> Vec<Span<'static>> {
     let unlit = Style::default().fg(palette.muted_fg);
     let lit = Style::default()
         .fg(palette.info_fg)
@@ -81,21 +91,21 @@ pub(crate) fn flow_lane_spans(
 
     let direction = flow.map(|flow| flow_direction(Some(flow), now_millis));
     let lit_count = if active {
-        flow_lit_count(flow, now_millis, CELLS)
+        flow_lit_count(flow, now_millis, cells)
     } else {
         0
     };
 
     if lit_count == 0 || direction.is_none() {
-        return vec![Span::styled("─".repeat(CELLS), unlit), Span::raw(" ")];
+        return vec![Span::styled("─".repeat(cells), unlit), Span::raw(" ")];
     }
 
     let direction = direction.unwrap_or(FlowDirection::Forward);
-    let mut spans = Vec::with_capacity(CELLS + 1);
-    for i in 0..CELLS {
+    let mut spans = Vec::with_capacity(cells + 1);
+    for i in 0..cells {
         let lit_here = match direction {
             FlowDirection::Forward => i < lit_count,
-            FlowDirection::Backward => i >= CELLS.saturating_sub(lit_count),
+            FlowDirection::Backward => i >= cells.saturating_sub(lit_count),
         };
         let style = if lit_here { lit } else { unlit };
         spans.push(Span::styled("─".to_string(), style));

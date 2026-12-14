@@ -924,7 +924,6 @@ where
 
 /// Read-modify-write of the `dashboardLayout` key alone under the config
 /// lock. A layout that fails validation is an error and nothing is written.
-#[allow(dead_code)] // wiring into the dashboard comes in the next phase
 pub(crate) fn save_dashboard_layout_at_path(
     path: &Path,
     layout: Option<DashboardPreference>,
@@ -1373,9 +1372,14 @@ impl AppState {
         })
     }
 
+    /// Where the app config lives, for work that must leave the state lock
+    /// (saving the layout from a blocking task).
+    pub(crate) fn config_path(&self) -> PathBuf {
+        self.config_path.clone()
+    }
+
     /// The saved dashboard layout, read from disk (invalid layouts are
     /// already dropped by `load_from_path`). Unreadable config means none.
-    #[allow(dead_code)] // wiring into the dashboard comes in the next phase
     pub(crate) fn saved_dashboard_layout(&self) -> Option<DashboardPreference> {
         AppConfig::load_from_path(&self.config_path)
             .ok()
@@ -1384,7 +1388,9 @@ impl AppState {
 
     /// Saves only `dashboardLayout` (`None` removes the key), leaving every
     /// other key as it is on disk. Invalid layouts are rejected unwritten.
-    #[allow(dead_code)] // wiring into the dashboard comes in the next phase
+    /// The dashboard saves through `save_dashboard_layout_at_path` from a
+    /// blocking task; this method form is for tests.
+    #[cfg(test)]
     pub(crate) fn save_dashboard_layout(
         &self,
         layout: Option<DashboardPreference>,
