@@ -9,7 +9,6 @@ use crate::state::{
     ShowDetailMode, UiLanguage, flow_anim_lit_count,
 };
 use crate::tui::text::{format_token_compact, format_usd_compact, terminal_cell_width, trim_line};
-use crate::usage_pricing;
 
 pub(crate) const FLOW_ROW_CELLS: usize = FLOW_ANIM_CELLS;
 pub(crate) const FLOW_LANE_LEFT_LABEL: &str = "Your computer ";
@@ -134,12 +133,12 @@ pub(crate) fn flow_turn_usage_spans(
         Some(usage) => {
             let input = format_token_compact(usage.tool_input_tokens);
             let output = format_token_compact(usage.tool_output_tokens);
-            // Flow usage is always freshly recorded turns, priced at the fallback
-            // estimate until per-turn model metadata exists.
-            let cost = format_usd_compact(usage_pricing::estimate_usage_cost_usd(
-                usage,
-                &usage_pricing::FALLBACK_MODEL_PRICING,
-            ));
+            // Priced by the session's reported model; a call without a priced model
+            // shows `?` instead of a made-up price.
+            let cost = match flow.turn_cost {
+                Some(cost) if cost.unpriced_tokens == 0 => format_usd_compact(cost.priced_usd),
+                _ => "?".to_string(),
+            };
             vec![
                 Span::styled(request_label, label_style),
                 Span::raw(" "),

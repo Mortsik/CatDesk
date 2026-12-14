@@ -1953,6 +1953,41 @@ async fn command_job_tools_document_restart_durability() {
 }
 
 #[tokio::test]
+async fn catdesk_instruction_lists_required_model_and_environment_arguments() {
+    let _env = env_lock();
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id: Some(json!("req-tools-list")),
+        method: "tools/list".into(),
+        params: json!({}),
+    };
+
+    for (mode, tool_mode) in [
+        (Mode::Both, ToolMode::MultiTools),
+        (Mode::Both, ToolMode::ReadOnly),
+    ] {
+        let response = handle_tools_list(&req, mode, tool_mode, &None).await;
+        let tools = response.result.as_ref().unwrap()["tools"]
+            .as_array()
+            .unwrap();
+        let instruction = tools
+            .iter()
+            .find(|tool| tool["name"] == "catdesk_instruction")
+            .expect("catdesk_instruction is listed");
+        assert_eq!(
+            instruction["inputSchema"],
+            crate::instruction_model::input_schema()
+        );
+        assert_eq!(
+            instruction["inputSchema"]["required"],
+            json!(["model_id", "variant", "environment"])
+        );
+        let description = instruction["description"].as_str().unwrap();
+        assert!(description.contains("model_id") && description.contains("\"others\""));
+    }
+}
+
+#[tokio::test]
 async fn multi_tools_list_exposes_run_command_mv_without_move_path_tool() {
     let _env = env_lock();
     let req = JsonRpcRequest {

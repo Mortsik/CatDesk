@@ -26,6 +26,15 @@ pub(crate) const CATDESK_INSTRUCTION_REQUIRED_MESSAGE: &str =
 pub(crate) const CATDESK_INSTRUCTION_REQUIRED_WIDGET_MESSAGE: &str = "ChatGPT didn’t call catdesk_instruction. CatDesk is asking it to call it now. You can ignore this message. It will retry automatically.";
 pub(crate) const CATDESK_INSTRUCTION_REQUIRED_CODE: &str = "CATDESK_INSTRUCTION_REQUIRED";
 
+/// Rejects a `catdesk_instruction` call whose model, variant or environment
+/// arguments are invalid. Carries only a fixed message, never the arguments.
+pub(crate) fn catdesk_instruction_model_error(
+    req: &JsonRpcRequest,
+    message: &str,
+) -> JsonRpcResponse {
+    tool_error_response(req, message.into())
+}
+
 fn catdesk_instruction_required_widget_payload(req: &JsonRpcRequest) -> Value {
     let tool_name = tool_name_from_request(req);
     let mut payload = base_widget_payload("tool_call", &tool_name, "failed", Some(&tool_name));

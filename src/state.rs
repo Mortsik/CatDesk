@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::browser::DetectedBrowser;
 use crate::command_jobs::CommandJobManager;
 use crate::usage_persistence::UsagePersistence;
+use crate::usage_pricing::CostEstimate;
 
 // UI telemetry is best-effort. A stalled terminal must not grow an unbounded
 // queue of request events in memory or block the server trying to publish them.
@@ -36,6 +37,8 @@ pub struct FlowLane {
     pub short_id: String,
     pub events: Vec<String>,
     pub turn_usage: Option<UsageTotals>,
+    /// Estimate for [`Self::turn_usage`], priced by the session's reported model.
+    pub turn_cost: Option<CostEstimate>,
     pub bootstrap_status_active: bool,
     pub bootstrap_progress: FlowBootstrapProgress,
     pub bootstrap_status_close_deadline_ms: Option<u128>,
@@ -87,7 +90,9 @@ pub use crate::usage_pricing::GPT_5_6_AND_EARLIER_USAGE_BUCKET;
 /// reads errored, which a model would take as "this text is complete".
 /// 11: create_handoff is opt-in (`handoff_enabled`, default off) and leaves
 /// tools/list unless the TUI setting enables it.
-pub const CURRENT_CHATGPT_CONNECTOR_REVISION: u32 = 11;
+/// 12: catdesk_instruction requires model_id, variant and environment, a
+/// model-visible input schema change.
+pub const CURRENT_CHATGPT_CONNECTOR_REVISION: u32 = 12;
 
 /// Token totals for one usage bucket.
 ///
@@ -146,7 +151,23 @@ struct UsageRateSample {
     recorded_at_ms: u128,
     tool_input_tokens: u64,
     tool_output_tokens: u64,
+    cost: CostEstimate,
 }
+
+/// Model and environment a session reported through `catdesk_instruction`,
+/// keyed by flow id for the TUI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionInstructionReport {
+    /// Display name such as `GPT-6.2 Sol`, `Unknown` or a custom model ID.
+    pub model: String,
+    /// `Chat`, `Work` or `Dot`.
+    pub environment: &'static str,
+    recorded_at_ms: u128,
+}
+
+/// Bound on remembered session reports; sessions that never send DELETE would
+/// otherwise grow the map for the whole process lifetime.
+const MAX_SESSION_REPORTS: usize = 1_024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -603,6 +624,14 @@ pub enum ServerUiEvent {
         flow_id: String,
         tool_input_tokens: u64,
         tool_output_tokens: u64,
+        /// Priced by the session's reported model; unpriced when it has none.
+        cost: CostEstimate,
+    },
+    /// Sent after a successful `catdesk_instruction` for the session's flow.
+    RecordInstructionReport {
+        flow_id: String,
+        model: String,
+        environment: &'static str,
     },
     Log {
         level: &'static str,
@@ -773,6 +802,9 @@ pub struct AppState {
     pub usage_by_model: BTreeMap<String, UsageTotals>,
     pub daily_usage_by_model: DailyUsageByModel,
     pub session_usage_totals: UsageTotals,
+    pub session_usage_cost: CostEstimate,
+    /// Latest `catdesk_instruction` report per flow id (hashed session id).
+    session_reports: HashMap<String, SessionInstructionReport>,
     usage_rate_samples: VecDeque<UsageRateSample>,
     usage_persistence: UsagePersistence,
     pub command_jobs: CommandJobManager,
@@ -1196,6 +1228,8 @@ impl AppState {
             usage_by_model: config.usage_by_model,
             daily_usage_by_model: config.daily_usage_by_model,
             session_usage_totals: UsageTotals::default(),
+            session_usage_cost: CostEstimate::default(),
+            session_reports: HashMap::new(),
             usage_rate_samples: VecDeque::new(),
             usage_persistence: UsagePersistence::new(config_path.clone()),
             command_jobs: crate::job_store::JobStore::default_dir()
@@ -1350,18 +1384,19 @@ impl AppState {
         self.daily_usage_by_model.clear();
     }
 
+    /// Records one tool call in `bucket` and returns its cost estimate.
     pub fn record_turn_usage(
         &mut self,
         bucket: &str,
         tool_input_tokens: u64,
         tool_output_tokens: u64,
-    ) {
+    ) -> CostEstimate {
         self.record_turn_usage_at(
             bucket,
             tool_input_tokens,
             tool_output_tokens,
             now_unix_millis(),
-        );
+        )
     }
 
     pub fn schedule_usage_persistence(&self) {
@@ -1379,7 +1414,7 @@ impl AppState {
         tool_input_tokens: u64,
         tool_output_tokens: u64,
         now_ms: u128,
-    ) {
+    ) -> CostEstimate {
         let day_key = local_usage_day_key(local_now());
         self.record_turn_usage_at_day(
             bucket,
@@ -1387,7 +1422,7 @@ impl AppState {
             tool_output_tokens,
             now_ms,
             &day_key,
-        );
+        )
     }
 
     fn record_turn_usage_at_day(
@@ -1397,7 +1432,8 @@ impl AppState {
         tool_output_tokens: u64,
         now_ms: u128,
         day_key: &str,
-    ) {
+    ) -> CostEstimate {
+        let cost = CostEstimate::for_tool_call(bucket, tool_input_tokens, tool_output_tokens);
         self.usage_by_model
             .entry(bucket.to_string())
             .or_default()
@@ -1410,16 +1446,31 @@ impl AppState {
             .accumulate(tool_input_tokens, tool_output_tokens, 1);
         self.session_usage_totals
             .accumulate(tool_input_tokens, tool_output_tokens, 1);
+        self.session_usage_cost.merge(cost);
         self.usage_rate_samples.push_back(UsageRateSample {
             recorded_at_ms: now_ms,
             tool_input_tokens,
             tool_output_tokens,
+            cost,
         });
         while self.usage_rate_samples.front().is_some_and(|sample| {
             now_ms.saturating_sub(sample.recorded_at_ms) > LIVE_USAGE_WINDOW_MS
         }) {
             self.usage_rate_samples.pop_front();
         }
+        cost
+    }
+
+    pub fn rolling_usage_cost(&self, now_ms: u128, window_ms: u128) -> CostEstimate {
+        let mut cost = CostEstimate::default();
+        for sample in self
+            .usage_rate_samples
+            .iter()
+            .filter(|sample| now_ms.saturating_sub(sample.recorded_at_ms) <= window_ms)
+        {
+            cost.merge(sample.cost);
+        }
+        cost
     }
 
     pub fn rolling_usage_totals(&self, now_ms: u128, window_ms: u128) -> UsageTotals {
@@ -1513,8 +1564,16 @@ impl AppState {
                 flow_id,
                 tool_input_tokens,
                 tool_output_tokens,
+                cost,
             } => {
-                self.record_flow_turn_usage(&flow_id, tool_input_tokens, tool_output_tokens);
+                self.record_flow_turn_usage(&flow_id, tool_input_tokens, tool_output_tokens, cost);
+            }
+            ServerUiEvent::RecordInstructionReport {
+                flow_id,
+                model,
+                environment,
+            } => {
+                self.record_session_report(&flow_id, model, environment);
             }
             ServerUiEvent::Log { level, message } => {
                 self.log(level, message);
@@ -1555,6 +1614,7 @@ impl AppState {
             let mut flow = self.flows.remove(idx);
             if starts_tool_call {
                 flow.turn_usage = None;
+                flow.turn_cost = None;
             }
             if starts_bootstrap_status {
                 if !flow.bootstrap_status_active {
@@ -1603,6 +1663,7 @@ impl AppState {
                 short_id: short_flow_id(flow_id),
                 events: trimmed,
                 turn_usage: None,
+                turn_cost: None,
                 bootstrap_status_active: starts_bootstrap_status,
                 bootstrap_progress,
                 bootstrap_status_close_deadline_ms: None,
@@ -1685,6 +1746,7 @@ impl AppState {
         flow_id: &str,
         tool_input_tokens: u64,
         tool_output_tokens: u64,
+        cost: CostEstimate,
     ) {
         let Some(flow) = self.flows.iter_mut().find(|flow| flow.flow_id == flow_id) else {
             // UI events are best-effort. A saturated bounded channel may drop
@@ -1694,12 +1756,49 @@ impl AppState {
         let mut usage = UsageTotals::default();
         usage.accumulate(tool_input_tokens, tool_output_tokens, 1);
         flow.turn_usage = Some(usage);
+        flow.turn_cost = Some(cost);
+    }
+
+    /// Remembers the model and environment a session reported. Keyed by flow id
+    /// so it survives the flow lane being pruned and recreated.
+    pub fn record_session_report(
+        &mut self,
+        flow_id: &str,
+        model: String,
+        environment: &'static str,
+    ) {
+        if !self.session_reports.contains_key(flow_id)
+            && self.session_reports.len() >= MAX_SESSION_REPORTS
+            && let Some(oldest) = self
+                .session_reports
+                .iter()
+                .min_by_key(|(_, report)| report.recorded_at_ms)
+                .map(|(id, _)| id.clone())
+        {
+            self.session_reports.remove(&oldest);
+        }
+        self.session_reports.insert(
+            flow_id.to_string(),
+            SessionInstructionReport {
+                model,
+                environment,
+                recorded_at_ms: now_unix_millis(),
+            },
+        );
+    }
+
+    /// Model and environment the session behind `flow_id` last reported.
+    /// Read by the TUI sessions panel; rendering is not wired up yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn session_report(&self, flow_id: &str) -> Option<&SessionInstructionReport> {
+        self.session_reports.get(flow_id)
     }
 
     pub fn begin_flow_close(&mut self, flow_id: &str) {
         let now_ms = now_unix_millis();
         self.connected_chat_ids.remove(flow_id);
         self.flow_bootstrap_progress.remove(flow_id);
+        self.session_reports.remove(flow_id);
         if let Some(flow) = self.flows.iter_mut().find(|flow| flow.flow_id == flow_id) {
             if flow.closing_started_ms.is_none() {
                 flow.closing_started_ms = Some(now_ms);
@@ -2549,9 +2648,20 @@ toolCallCount = 0
             flow_id: "dropped-flow".to_string(),
             tool_input_tokens: 123,
             tool_output_tokens: 45,
+            cost: CostEstimate::default(),
+        });
+        app.apply_server_ui_event(ServerUiEvent::RecordInstructionReport {
+            flow_id: "dropped-flow".to_string(),
+            model: "GPT-6 Sol".to_string(),
+            environment: "Chat",
         });
 
         assert!(app.flows.is_empty());
+        assert_eq!(
+            app.session_report("dropped-flow").map(|r| r.model.as_str()),
+            Some("GPT-6 Sol"),
+            "a report must outlive a dropped flow event"
+        );
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace);
     }
@@ -2565,7 +2675,8 @@ toolCallCount = 0
             &["tools/call:read".to_string()],
             FlowDirection::Forward,
         );
-        app.record_flow_turn_usage("stateless", 123, 45);
+        let cost = CostEstimate::for_tool_call("model:gpt-6.2-astra", 123, 45);
+        app.record_flow_turn_usage("stateless", 123, 45, cost);
 
         let usage = app
             .flows
@@ -2576,18 +2687,72 @@ toolCallCount = 0
         assert_eq!(usage.tool_output_tokens, 45);
         assert_eq!(usage.total_tokens, 168);
         assert_eq!(usage.tool_call_count, 1);
+        assert_eq!(app.flows.first().unwrap().turn_cost, Some(cost));
+        assert!(cost.priced_usd > 0.0 && cost.unpriced_tokens == 0);
 
         app.record_flow(
             "stateless",
             &["tools/call:search".to_string()],
             FlowDirection::Forward,
         );
+        let flow = app.flows.first().expect("missing flow");
+        assert!(flow.turn_usage.is_none());
+        assert!(flow.turn_cost.is_none());
+
+        let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn turn_usage_is_priced_per_bucket_and_tracked_for_session_and_rolling_window() {
+        let (mut app, workspace, config_path) = test_app("catdesk-usage-cost-per-bucket");
+
+        // gpt-6.2-astra: $8 in / $40 out per 1M; tool input is LLM output.
+        let priced = app.record_turn_usage_at("model:gpt-6.2-astra", 100_000, 10_000, 1_000);
+        assert!((priced.priced_usd - 4.08).abs() < 1e-9, "{priced:?}");
+        assert_eq!(priced.unpriced_tokens, 0);
+        let unpriced =
+            app.record_turn_usage_at(crate::usage_pricing::UNPRICED_USAGE_BUCKET, 100, 20, 2_000);
+        assert_eq!(unpriced.priced_usd, 0.0);
+        assert_eq!(unpriced.unpriced_tokens, 120);
+
+        assert!((app.session_usage_cost.priced_usd - 4.08).abs() < 1e-9);
+        assert_eq!(app.session_usage_cost.unpriced_tokens, 120);
+        let rolling = app.rolling_usage_cost(2_000, LIVE_USAGE_WINDOW_MS);
+        assert_eq!(rolling, app.session_usage_cost);
+        let later = app.rolling_usage_cost(1_000 + LIVE_USAGE_WINDOW_MS + 1, LIVE_USAGE_WINDOW_MS);
+        assert_eq!(later.priced_usd, 0.0, "the priced sample left the window");
+        assert_eq!(later.unpriced_tokens, 120);
+
+        let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn session_reports_are_replaced_dropped_on_close_and_bounded() {
+        let (mut app, workspace, config_path) = test_app("catdesk-session-reports");
+
+        app.apply_server_ui_event(ServerUiEvent::RecordInstructionReport {
+            flow_id: "session:a".to_string(),
+            model: "GPT-6.2 Sol".to_string(),
+            environment: "Chat",
+        });
+        app.record_session_report("session:a", "GPT-6.1 Terra".to_string(), "Work");
+        let report = app.session_report("session:a").expect("report");
+        assert_eq!(report.model, "GPT-6.1 Terra");
+        assert_eq!(report.environment, "Work");
+        assert!(app.session_report("session:b").is_none());
+
+        app.begin_flow_close("session:a");
+        assert!(app.session_report("session:a").is_none());
+
+        for index in 0..MAX_SESSION_REPORTS + 5 {
+            app.record_session_report(&format!("session:{index}"), "Unknown".to_string(), "Dot");
+        }
+        assert_eq!(app.session_reports.len(), MAX_SESSION_REPORTS);
         assert!(
-            app.flows
-                .first()
-                .expect("missing flow")
-                .turn_usage
-                .is_none()
+            app.session_report(&format!("session:{}", MAX_SESSION_REPORTS + 4))
+                .is_some()
         );
 
         let _ = std::fs::remove_file(config_path);

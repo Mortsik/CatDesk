@@ -5,8 +5,11 @@
 //! [`ModelPricing`] and prices usage maps without ever panicking: buckets without a
 //! registry entry are reported as unpriced so the dashboard can render `N/A`.
 //!
-//! New buckets join the registry by adding a `pricing_for_bucket` arm plus a price
-//! constant; no dashboard or persistence change should be needed.
+//! New models join the registry by adding a row to [`MODEL_RATES`]; no dashboard or
+//! persistence change should be needed. Rates are OpenAI Standard text rates, short
+//! context, uncached (USD per 1M tokens), verified 2026-12-06:
+//! <https://developers.openai.com/api/docs/pricing>. The cost is an API-equivalent
+//! estimate of the tool traffic, not an API bill.
 
 use std::collections::BTreeMap;
 
@@ -16,23 +19,25 @@ use crate::state::UsageTotals;
 /// New turns must never be written here; the entry only keeps historic totals priced.
 pub const GPT_5_6_AND_EARLIER_USAGE_BUCKET: &str = "through-gpt-5.6";
 
-/// Bucket for new turns whose model is unknown. ChatGPT connectors do not report the
-/// model yet, so this is the current primary bucket; it is priced at the legacy rate
-/// and flagged [`ModelPricing::estimated`].
+/// Historic bucket of turns recorded before sessions reported their model. It stays
+/// priced at the legacy rate (flagged [`ModelPricing::estimated`]) so existing
+/// persisted usage keeps its estimate; new turns never land here.
 pub const FALLBACK_USAGE_BUCKET: &str = "unattributed";
 
-/// Registry bucket for turns attributed to GPT-6 Sol. Connectors do not report model
-/// metadata yet, so no turn lands here today; the entry prices future attribution
-/// (see [`bucket_for_model`]) at the published Sol-tier API list rate.
+/// Bucket for new turns without a priced model: the session never reported one
+/// through `catdesk_instruction`, or reported a model/variant without a listed rate.
+/// It has no registry entry, so its tokens are counted but never priced.
+pub const UNPRICED_USAGE_BUCKET: &str = "unpriced";
+
+/// Registry bucket for turns attributed to GPT-6 Sol (see [`bucket_for_model`]).
+#[cfg(test)]
 pub const GPT_6_SOL_USAGE_BUCKET: &str = "model:gpt-6-sol";
+
+/// Prefix of buckets written for a reported model.
+const MODEL_BUCKET_PREFIX: &str = "model:";
 
 const GPT_5_6_AND_EARLIER_INPUT_USD_PER_1M: f64 = 5.0;
 const GPT_5_6_AND_EARLIER_OUTPUT_USD_PER_1M: f64 = 30.0;
-
-/// GPT-6 Sol API list price (the whole Sol tier shares this rate). Source: OpenRouter
-/// live model list fetched 2026-10-08, matching the published 50% Sol-tier price cut.
-const GPT_6_SOL_INPUT_USD_PER_1M: f64 = 2.0;
-const GPT_6_SOL_OUTPUT_USD_PER_1M: f64 = 10.0;
 
 /// Legacy history is real billed usage, not an estimate.
 const GPT_5_6_AND_EARLIER_MODEL_PRICING: ModelPricing = ModelPricing {
@@ -49,11 +54,27 @@ pub const FALLBACK_MODEL_PRICING: ModelPricing = ModelPricing {
 };
 
 /// Price-list entry, not a legacy-rate estimate.
-const GPT_6_SOL_MODEL_PRICING: ModelPricing = ModelPricing {
-    llm_input_usd_per_1m: GPT_6_SOL_INPUT_USD_PER_1M,
-    llm_output_usd_per_1m: GPT_6_SOL_OUTPUT_USD_PER_1M,
-    estimated: false,
-};
+const fn list_price(llm_input_usd_per_1m: f64, llm_output_usd_per_1m: f64) -> ModelPricing {
+    ModelPricing {
+        llm_input_usd_per_1m,
+        llm_output_usd_per_1m,
+        estimated: false,
+    }
+}
+
+/// Reported `{model_id}-{variant}` -> price-list rate.
+const MODEL_RATES: [(&str, ModelPricing); 10] = [
+    ("gpt-6.2-astra", list_price(8.0, 40.0)),
+    ("gpt-6.2-sol", list_price(2.0, 10.0)),
+    ("gpt-6.1-sol", list_price(2.0, 10.0)),
+    ("gpt-6.1-terra", list_price(1.0, 5.0)),
+    ("gpt-6-astra", list_price(10.0, 50.0)),
+    ("gpt-6-sol", list_price(2.0, 10.0)),
+    ("gpt-6-luna", list_price(0.10, 0.50)),
+    ("gpt-5.6-sol", list_price(5.0, 30.0)),
+    ("gpt-5.6-terra", list_price(2.0, 12.0)),
+    ("gpt-5.6-luna", list_price(0.20, 1.20)),
+];
 
 /// Per-1M-token pricing for one usage bucket.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,6 +104,28 @@ impl CostEstimate {
     pub fn is_unpriced(&self) -> bool {
         self.priced_usd == 0.0 && self.unpriced_tokens > 0
     }
+
+    /// Estimate for one tool call in `bucket`: priced when the registry knows the
+    /// bucket, otherwise its tokens are counted as unpriced.
+    pub fn for_tool_call(bucket: &str, tool_input_tokens: u64, tool_output_tokens: u64) -> Self {
+        match pricing_for_bucket(bucket) {
+            Some(pricing) => Self {
+                priced_usd: (tool_input_tokens as f64 * pricing.llm_output_usd_per_1m
+                    + tool_output_tokens as f64 * pricing.llm_input_usd_per_1m)
+                    / 1_000_000.0,
+                unpriced_tokens: 0,
+            },
+            None => Self {
+                priced_usd: 0.0,
+                unpriced_tokens: tool_input_tokens.saturating_add(tool_output_tokens),
+            },
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.priced_usd += other.priced_usd;
+        self.unpriced_tokens = self.unpriced_tokens.saturating_add(other.unpriced_tokens);
+    }
 }
 
 /// Registry lookup. `None` means "unknown bucket" — callers render it as unpriced
@@ -91,17 +134,23 @@ pub fn pricing_for_bucket(bucket: &str) -> Option<ModelPricing> {
     match bucket {
         GPT_5_6_AND_EARLIER_USAGE_BUCKET => Some(GPT_5_6_AND_EARLIER_MODEL_PRICING),
         FALLBACK_USAGE_BUCKET => Some(FALLBACK_MODEL_PRICING),
-        GPT_6_SOL_USAGE_BUCKET => Some(GPT_6_SOL_MODEL_PRICING),
-        _ => None,
+        _ => rate_for_model(bucket.strip_prefix(MODEL_BUCKET_PREFIX).unwrap_or(bucket)),
     }
 }
 
-/// Usage bucket for turns produced by `model`. `None` (model metadata is not reported
-/// yet) falls back to [`FALLBACK_USAGE_BUCKET`].
+/// Price-list rate of a reported `{model_id}-{variant}` model.
+pub fn rate_for_model(model: &str) -> Option<ModelPricing> {
+    MODEL_RATES
+        .iter()
+        .find_map(|(id, pricing)| (*id == model).then_some(*pricing))
+}
+
+/// Usage bucket for turns produced by `model`. `None` (the session reported no
+/// model) goes to [`UNPRICED_USAGE_BUCKET`].
 pub fn bucket_for_model(model: Option<&str>) -> String {
     match model {
-        Some(model) => format!("model:{model}"),
-        None => FALLBACK_USAGE_BUCKET.to_string(),
+        Some(model) => format!("{MODEL_BUCKET_PREFIX}{model}"),
+        None => UNPRICED_USAGE_BUCKET.to_string(),
     }
 }
 
@@ -178,13 +227,66 @@ mod tests {
 
     #[test]
     fn bucket_for_model_falls_back_without_model_metadata() {
-        assert_eq!(bucket_for_model(None), FALLBACK_USAGE_BUCKET);
+        assert_eq!(bucket_for_model(None), UNPRICED_USAGE_BUCKET);
+        assert_ne!(
+            bucket_for_model(None),
+            FALLBACK_USAGE_BUCKET,
+            "new unreported usage must not reuse the historic estimated bucket"
+        );
         assert_eq!(bucket_for_model(Some("gpt-5.7")), "model:gpt-5.7");
         assert_eq!(
             bucket_for_model(Some("gpt-6-sol")),
             GPT_6_SOL_USAGE_BUCKET,
             "the registry bucket must match what bucket_for_model generates"
         );
+    }
+
+    #[test]
+    fn model_rates_price_reported_models_and_leave_the_rest_unpriced() {
+        let astra = pricing_for_bucket("model:gpt-6.2-astra").expect("astra rate");
+        assert_eq!(astra.llm_input_usd_per_1m, 8.0);
+        assert_eq!(astra.llm_output_usd_per_1m, 40.0);
+        assert!(!astra.estimated);
+        let luna = rate_for_model("gpt-6-luna").expect("luna rate");
+        assert_eq!(
+            (luna.llm_input_usd_per_1m, luna.llm_output_usd_per_1m),
+            (0.10, 0.50)
+        );
+        // Bare model ids are accepted as buckets too.
+        assert_eq!(pricing_for_bucket("gpt-6.2-astra"), Some(astra));
+        for unpriced in [
+            UNPRICED_USAGE_BUCKET,
+            "model:gpt-6.2",
+            "model:gpt-6.2-luna",
+            "model:vendor/model-1",
+            "model:",
+        ] {
+            assert_eq!(pricing_for_bucket(unpriced), None, "{unpriced}");
+        }
+    }
+
+    #[test]
+    fn tool_call_cost_charges_arguments_at_the_output_rate_or_stays_unpriced() {
+        let cost = CostEstimate::for_tool_call("model:gpt-6.2-astra", 100_000, 10_000);
+        assert!((cost.priced_usd - 4.08).abs() < 1e-12, "{cost:?}");
+        assert_eq!(cost.unpriced_tokens, 0);
+
+        let cost = CostEstimate::for_tool_call(UNPRICED_USAGE_BUCKET, 100_000, 10_000);
+        assert_eq!(cost.priced_usd, 0.0);
+        assert_eq!(cost.unpriced_tokens, 110_000);
+        assert!(cost.is_unpriced());
+
+        // The historic bucket keeps its legacy-rate estimate.
+        let legacy = CostEstimate::for_tool_call(GPT_5_6_AND_EARLIER_USAGE_BUCKET, 100, 20);
+        assert!((legacy.priced_usd - 0.0031).abs() < 1e-12);
+        let fallback = CostEstimate::for_tool_call(FALLBACK_USAGE_BUCKET, 100, 20);
+        assert_eq!(fallback.priced_usd, legacy.priced_usd);
+
+        let mut merged = CostEstimate::for_tool_call("model:gpt-6-sol", 0, 1_000_000);
+        merged.merge(CostEstimate::for_tool_call(UNPRICED_USAGE_BUCKET, 3, 4));
+        assert_eq!(merged.priced_usd, 2.0);
+        assert_eq!(merged.unpriced_tokens, 7);
+        assert!(!merged.is_unpriced(), "mixed totals are partially priced");
     }
 
     #[test]

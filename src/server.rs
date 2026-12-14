@@ -23,6 +23,7 @@ use tokio::sync::{Mutex, mpsc::Sender};
 use crate::command;
 use crate::command_jobs::CommandJobManager;
 use crate::devtools::DevtoolsBridge;
+use crate::instruction_model::{self, InstructionReport, Selection};
 use crate::mcp::{self, JsonRpcRequest, WIDGET_PAYLOAD_META_KEY};
 use crate::project_scope;
 use crate::request_lifecycle::{RequestStage, TerminalReason};
@@ -164,8 +165,49 @@ impl InstructionGate {
         &self.large_results
     }
 
+    /// Opens the gate for the session and stores the model and environment it
+    /// reported. Only called after a successful `catdesk_instruction`.
+    fn complete(&self, session: &ClientSession, report: InstructionReport) {
+        self.contexts
+            .complete_instruction(session.namespace(), report);
+    }
+
+    #[cfg(test)]
     fn mark_called(&self, session: &ClientSession) {
         self.contexts.mark_instruction_called(session.namespace());
+    }
+
+    /// Usage bucket for the session's tool calls: the model it last reported, or
+    /// the unpriced bucket when it reported none (or one without a listed rate).
+    fn usage_bucket(&self, session: &ClientSession) -> String {
+        self.contexts
+            .instruction_report(session.namespace())
+            .map_or_else(
+                || usage_pricing::bucket_for_model(None),
+                |report| report.usage_bucket(),
+            )
+    }
+
+    /// Message that must reject a `catdesk_instruction` call before it runs, if any.
+    /// `others` announces an unlisted model and arms a single retry with its exact ID;
+    /// an unlisted ID is only accepted from a session that announced it.
+    fn model_message(
+        &self,
+        session: &ClientSession,
+        selection: Selection<'_>,
+    ) -> Option<&'static str> {
+        match selection {
+            Selection::Others => {
+                self.contexts.mark_other_model_pending(session.namespace());
+                Some(instruction_model::OTHER_MODEL_RETRY_MESSAGE)
+            }
+            Selection::Unlisted { .. }
+                if !self.contexts.other_model_pending(session.namespace()) =>
+            {
+                Some(instruction_model::UNLISTED_MODEL_MESSAGE)
+            }
+            _ => None,
+        }
     }
 
     fn forget(&self, session: &ClientSession) {
@@ -1639,7 +1681,10 @@ mod tests {
                 RequestClass::Control,
             ),
             (
-                tool_call_body("catdesk_instruction", json!({})),
+                tool_call_body(
+                    "catdesk_instruction",
+                    json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+                ),
                 RequestClass::Control,
             ),
             (
@@ -3326,7 +3371,10 @@ mod tests {
 
         let instruction_response = post_mcp(
             State(server_state.clone()),
-            tool_call_body("catdesk_instruction", json!({})),
+            tool_call_body(
+                "catdesk_instruction",
+                json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+            ),
         )
         .await;
         assert_eq!(instruction_response.status(), StatusCode::OK);
@@ -3370,6 +3418,305 @@ mod tests {
         let _ = std::fs::remove_dir_all(config_root);
     }
 
+    async fn call_as_session(
+        server_state: &ServerState,
+        session: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Value {
+        let body = tool_call_body(name, arguments);
+        let response = post_mcp_http(
+            State(server_state.clone()),
+            modern_mcp_headers_for_session(&body, session),
+            None,
+            body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn instruction_arguments(model_id: &str, variant: &str, environment: &str) -> Value {
+        json!({"model_id": model_id, "variant": variant, "environment": environment})
+    }
+
+    fn tool_error_text(response: &Value) -> Option<&str> {
+        (response.pointer("/result/isError").and_then(Value::as_bool) == Some(true))
+            .then(|| {
+                response
+                    .pointer("/result/content/0/text")
+                    .and_then(Value::as_str)
+            })
+            .flatten()
+    }
+
+    #[tokio::test]
+    async fn catdesk_instruction_reports_the_model_and_prices_each_session_by_it() {
+        let workspace_root = unique_temp_path("catdesk-instruction-model-workspace");
+        let config_root = unique_temp_path("catdesk-instruction-model-config");
+        std::fs::create_dir_all(&workspace_root).expect("create workspace");
+        std::fs::create_dir_all(&config_root).expect("create config dir");
+        std::fs::write(workspace_root.join("hello.txt"), "hello world\n").expect("write file");
+        let app = AppState::new_for_test(
+            8787,
+            workspace_root.to_string_lossy().into_owned(),
+            config_root.join("config.toml"),
+        )
+        .expect("create app state");
+        let app_state = Arc::new(Mutex::new(app));
+        let (ui_tx, mut ui_rx) = channel(crate::state::UI_EVENT_CAPACITY);
+        let gate = InstructionGate::with_anonymous(false);
+        let server_state = ServerState {
+            app: app_state.clone(),
+            devtools: None,
+            command_jobs: CommandJobManager::new(),
+            ui_events: ui_tx,
+            catdesk_instruction_called: gate.clone(),
+        };
+        let session_a = ClientSession::from_request(
+            &modern_mcp_headers_for_session(&tool_call_body("read", json!({})), "model-a"),
+            None,
+        );
+        let session_b = ClientSession::from_request(
+            &modern_mcp_headers_for_session(&tool_call_body("read", json!({})), "model-b"),
+            None,
+        );
+        let session_c = ClientSession::from_request(
+            &modern_mcp_headers_for_session(&tool_call_body("read", json!({})), "model-c"),
+            None,
+        );
+        let instruction = "catdesk_instruction";
+        let read = || json!({ "paths": ["hello.txt"] });
+
+        // Missing, malformed or extra arguments never open the gate.
+        for (arguments, message) in [
+            (json!({}), "catdesk_instruction requires model_id."),
+            (
+                json!({"model_id": "gpt-6", "variant": "sol"}),
+                "catdesk_instruction requires environment.",
+            ),
+            (
+                instruction_arguments("gpt-6", "sol", "api"),
+                "environment must be chat, work, or dot.",
+            ),
+            (
+                instruction_arguments("gpt-6.2", "terra", "chat"),
+                "This variant is not listed for model_id. For an unlisted model, use \"others\" first.",
+            ),
+        ] {
+            let response = call_as_session(&server_state, "model-a", instruction, arguments).await;
+            assert_eq!(tool_error_text(&response), Some(message), "{response}");
+        }
+        assert!(!gate.is_called(&session_a));
+        assert_eq!(
+            gate.contexts.instruction_report(session_a.namespace()),
+            None
+        );
+        let blocked = call_as_session(&server_state, "model-a", "read", read()).await;
+        assert_eq!(
+            blocked.pointer("/result/structuredContent/errorCode"),
+            Some(&json!("CATDESK_INSTRUCTION_REQUIRED"))
+        );
+        while ui_rx.try_recv().is_ok() {}
+
+        // A listed model succeeds and is reported to the TUI for its flow.
+        let ok = call_as_session(
+            &server_state,
+            "model-a",
+            instruction,
+            instruction_arguments("gpt-6.2", "astra", "work"),
+        )
+        .await;
+        assert_eq!(tool_error_text(&ok), None, "{ok}");
+        assert!(gate.is_called(&session_a));
+        let report = gate
+            .contexts
+            .instruction_report(session_a.namespace())
+            .expect("session a report");
+        assert_eq!(report.model_name(), "GPT-6.2 Astra");
+        let mut reported = Vec::new();
+        while let Ok(event) = ui_rx.try_recv() {
+            if let ServerUiEvent::RecordInstructionReport {
+                flow_id,
+                model,
+                environment,
+            } = event
+            {
+                reported.push((flow_id, model, environment));
+            }
+        }
+        assert_eq!(
+            reported,
+            vec![(
+                session_a.flow_id.clone(),
+                "GPT-6.2 Astra".to_string(),
+                "Work"
+            )]
+        );
+
+        // An unlisted ID needs the `others` announcement from the same session.
+        let unlisted = instruction_arguments("vendor/model-1", "unknown", "chat");
+        for session in ["model-b", "model-c"] {
+            let response =
+                call_as_session(&server_state, session, instruction, unlisted.clone()).await;
+            assert_eq!(
+                tool_error_text(&response),
+                Some(instruction_model::UNLISTED_MODEL_MESSAGE),
+                "{response}"
+            );
+        }
+        let others = call_as_session(
+            &server_state,
+            "model-b",
+            instruction,
+            instruction_arguments("others", "unknown", "chat"),
+        )
+        .await;
+        assert_eq!(
+            tool_error_text(&others),
+            Some(instruction_model::OTHER_MODEL_RETRY_MESSAGE)
+        );
+        assert!(!gate.is_called(&session_b), "others must not open the gate");
+        assert_eq!(
+            gate.contexts.instruction_report(session_b.namespace()),
+            None
+        );
+        let premature =
+            call_as_session(&server_state, "model-c", instruction, unlisted.clone()).await;
+        assert_eq!(
+            tool_error_text(&premature),
+            Some(instruction_model::UNLISTED_MODEL_MESSAGE),
+            "session c cannot reuse b's announcement"
+        );
+        let custom = call_as_session(&server_state, "model-b", instruction, unlisted.clone()).await;
+        assert_eq!(tool_error_text(&custom), None, "{custom}");
+        assert_eq!(
+            gate.contexts
+                .instruction_report(session_b.namespace())
+                .expect("session b report")
+                .model_name(),
+            "vendor/model-1"
+        );
+        // The announcement is spent once the retry succeeds.
+        let again = call_as_session(&server_state, "model-b", instruction, unlisted).await;
+        assert_eq!(
+            tool_error_text(&again),
+            Some(instruction_model::UNLISTED_MODEL_MESSAGE)
+        );
+        assert!(!gate.is_called(&session_c));
+
+        // Tool calls land in the bucket of the session's own reported model.
+        let mut read_usage = async |session: &str, bucket: &str| {
+            let before = app_state.lock().await.usage_by_model.clone();
+            while ui_rx.try_recv().is_ok() {}
+            let response = call_as_session(&server_state, session, "read", read()).await;
+            assert_eq!(
+                response.pointer("/result/structuredContent/files/0/text"),
+                Some(&json!("hello world\n")),
+                "{response}"
+            );
+            let app = app_state.lock().await;
+            let mut changed: Vec<_> = app
+                .usage_by_model
+                .iter()
+                .filter(|(key, usage)| before.get(*key) != Some(*usage))
+                .map(|(key, _)| key.clone())
+                .collect();
+            changed.sort();
+            assert_eq!(changed, vec![bucket.to_string()], "{session}");
+            drop(app);
+            let mut cost = None;
+            while let Ok(event) = ui_rx.try_recv() {
+                if let ServerUiEvent::RecordTurnUsage {
+                    cost: turn_cost, ..
+                } = event
+                {
+                    cost = Some(turn_cost);
+                }
+            }
+            cost.expect("turn usage event")
+        };
+        let priced = read_usage("model-a", "model:gpt-6.2-astra").await;
+        assert!(
+            priced.priced_usd > 0.0 && priced.unpriced_tokens == 0,
+            "{priced:?}"
+        );
+        let unpriced = read_usage("model-b", "unpriced").await;
+        assert_eq!(unpriced.priced_usd, 0.0);
+        assert!(unpriced.unpriced_tokens > 0);
+
+        // A later report replaces the model for the following calls only.
+        let switched = call_as_session(
+            &server_state,
+            "model-a",
+            instruction,
+            instruction_arguments("gpt-6", "luna", "dot"),
+        )
+        .await;
+        assert_eq!(tool_error_text(&switched), None, "{switched}");
+        let luna = read_usage("model-a", "model:gpt-6-luna").await;
+        assert!(luna.priced_usd > 0.0 && luna.priced_usd < priced.priced_usd);
+        let sessions = app_state.lock().await.usage_by_model.clone();
+        assert!(sessions.contains_key("model:gpt-6.2-astra"));
+
+        // Ending the session forgets its report.
+        gate.forget(&session_a);
+        assert_eq!(
+            gate.contexts.instruction_report(session_a.namespace()),
+            None
+        );
+        // A gate opened without any report (anonymous, pre-set) stays unpriced.
+        assert_eq!(
+            InstructionGate::with_anonymous(true).usage_bucket(&session_a),
+            usage_pricing::UNPRICED_USAGE_BUCKET
+        );
+
+        let _ = std::fs::remove_dir_all(workspace_root);
+        let _ = std::fs::remove_dir_all(config_root);
+    }
+
+    #[tokio::test]
+    async fn anonymous_sessions_keep_one_process_wide_report() {
+        let workspace_root = unique_temp_path("catdesk-instruction-anon-workspace");
+        let config_root = unique_temp_path("catdesk-instruction-anon-config");
+        std::fs::create_dir_all(&workspace_root).expect("create workspace");
+        std::fs::create_dir_all(&config_root).expect("create config dir");
+        let app = AppState::new_for_test(
+            8787,
+            workspace_root.to_string_lossy().into_owned(),
+            config_root.join("config.toml"),
+        )
+        .expect("create app state");
+        let (ui_tx, _ui_rx) = channel(crate::state::UI_EVENT_CAPACITY);
+        let gate = InstructionGate::with_anonymous(false);
+        let server_state = ServerState {
+            app: Arc::new(Mutex::new(app)),
+            devtools: None,
+            command_jobs: CommandJobManager::new(),
+            ui_events: ui_tx,
+            catdesk_instruction_called: gate.clone(),
+        };
+
+        let response = post_mcp_json_with_show_detail_mode(
+            &server_state,
+            tool_call_body(
+                "catdesk_instruction",
+                instruction_arguments("gpt-5.6", "terra", "dot"),
+            ),
+            ShowDetailMode::Disable,
+        )
+        .await;
+        assert_eq!(tool_error_text(&response), None, "{response}");
+        let report = gate.contexts.instruction_report(None).expect("report");
+        assert_eq!(report.model_name(), "GPT-5.6 Terra");
+        assert_eq!(report.usage_bucket(), "model:gpt-5.6-terra");
+        assert!(gate.contexts.instruction_report(Some("other")).is_none());
+
+        let _ = std::fs::remove_dir_all(workspace_root);
+        let _ = std::fs::remove_dir_all(config_root);
+    }
+
     #[tokio::test]
     async fn instruction_gate_is_isolated_between_mcp_sessions() {
         let workspace_root = unique_temp_path("catdesk-session-instruction-workspace");
@@ -3395,7 +3742,10 @@ mod tests {
             catdesk_instruction_called: InstructionGate::with_anonymous(false),
         };
 
-        let instruction_body = tool_call_body("catdesk_instruction", json!({}));
+        let instruction_body = tool_call_body(
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        );
         let instruction = post_mcp_http(
             State(server_state.clone()),
             modern_mcp_headers_for_session(&instruction_body, "client-a-secret-session"),
@@ -3494,11 +3844,17 @@ mod tests {
         let (ui_tx, _ui_rx) = channel(crate::state::UI_EVENT_CAPACITY);
         let gate = InstructionGate::with_anonymous(false);
         let session_a = ClientSession::from_headers(&modern_mcp_headers_for_session(
-            &tool_call_body("catdesk_instruction", json!({})),
+            &tool_call_body(
+                "catdesk_instruction",
+                json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+            ),
             "session-a",
         ));
         let session_b = ClientSession::from_headers(&modern_mcp_headers_for_session(
-            &tool_call_body("catdesk_instruction", json!({})),
+            &tool_call_body(
+                "catdesk_instruction",
+                json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+            ),
             "session-b",
         ));
         gate.mark_called(&session_a);
@@ -3673,8 +4029,13 @@ mod tests {
         };
 
         for session_id in ["chat-a", "chat-b"] {
-            let body =
-                with_openai_session(tool_call_body("catdesk_instruction", json!({})), session_id);
+            let body = with_openai_session(
+                tool_call_body(
+                    "catdesk_instruction",
+                    json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+                ),
+                session_id,
+            );
             let headers = modern_mcp_headers_for_body(&body);
             assert!(headers.get(MCP_SESSION_ID_HEADER).is_none());
             let response = post_mcp_http(State(server_state.clone()), headers, None, body).await;
@@ -3719,7 +4080,10 @@ mod tests {
             ui_events: ui_tx,
             catdesk_instruction_called: InstructionGate::with_anonymous(false),
         };
-        let request = tool_call_body("catdesk_instruction", json!({}));
+        let request = tool_call_body(
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        );
         let headers = modern_mcp_headers_for_session(&request, "queue-saturated-session");
         let response =
             post_mcp_http(State(server_state.clone()), headers.clone(), None, request).await;
@@ -3763,7 +4127,10 @@ mod tests {
         let (ui_tx, _ui_rx) = channel(crate::state::UI_EVENT_CAPACITY);
         let gate = InstructionGate::with_anonymous(false);
         let session_id = "project-session-a";
-        let instruction_body = tool_call_body("catdesk_instruction", json!({}));
+        let instruction_body = tool_call_body(
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        );
         let session = ClientSession::from_headers(&modern_mcp_headers_for_session(
             &instruction_body,
             session_id,
@@ -3958,7 +4325,10 @@ mod tests {
         }
 
         for session_id in ["session-a", "session-b", "session-c"] {
-            let body = tool_call_body("catdesk_instruction", json!({}));
+            let body = tool_call_body(
+                "catdesk_instruction",
+                json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+            );
             let session =
                 ClientSession::from_headers(&modern_mcp_headers_for_session(&body, session_id));
             gate.mark_called(&session);
@@ -4043,7 +4413,10 @@ mod tests {
         let (ui_tx, _ui_rx) = channel(crate::state::UI_EVENT_CAPACITY);
         let gate = InstructionGate::with_anonymous(false);
         for session_id in ["session-a", "session-b"] {
-            let body = tool_call_body("catdesk_instruction", json!({}));
+            let body = tool_call_body(
+                "catdesk_instruction",
+                json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+            );
             let session =
                 ClientSession::from_headers(&modern_mcp_headers_for_session(&body, session_id));
             gate.mark_called(&session);
@@ -4128,7 +4501,10 @@ mod tests {
         let gate = InstructionGate::with_anonymous(false);
         for index in 0..18 {
             let session_id = format!("stress-session-{index}");
-            let body = tool_call_body("catdesk_instruction", json!({}));
+            let body = tool_call_body(
+                "catdesk_instruction",
+                json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+            );
             let session =
                 ClientSession::from_headers(&modern_mcp_headers_for_session(&body, &session_id));
             gate.mark_called(&session);
@@ -4320,7 +4696,10 @@ mod tests {
 
         let instruction = post_mcp_json_with_show_detail_mode(
             &server_state,
-            tool_call_body("catdesk_instruction", json!({})),
+            tool_call_body(
+                "catdesk_instruction",
+                json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+            ),
             ShowDetailMode::Disable,
         )
         .await;
@@ -4969,23 +5348,46 @@ async fn post_mcp_inner(
         }
     }
     let project_signal = project_signal_for_request(&req, &workspace_root);
-    let response = mcp::handle_request_with_session(
-        &req,
-        &workspace_root,
-        mascot_seed,
-        ngrok_url.as_deref(),
-        mode,
-        tool_mode,
-        set_catdesk_as_co_author,
-        s.catdesk_instruction_called.is_called(&client_session),
-        &s.command_jobs,
-        &s.devtools,
-        show_detail_mode,
-        s.catdesk_instruction_called.large_results(),
-        client_session.namespace(),
-        active_project.as_deref(),
-    )
-    .await;
+    let selection = (req.method == "tools/call"
+        && req.params.get("name").and_then(Value::as_str) == Some("catdesk_instruction"))
+    .then(|| instruction_model::parse(req.params.get("arguments")))
+    .transpose();
+    // Priced by the model the session reported before this call started; another
+    // request may update the report while this tool runs. A successful
+    // catdesk_instruction below switches its own call to the model it reports.
+    let mut usage_bucket = if req.method == "tools/call" && matches!(selection, Ok(None)) {
+        s.catdesk_instruction_called.usage_bucket(&client_session)
+    } else {
+        usage_pricing::bucket_for_model(None)
+    };
+    let model_message = match selection {
+        Err(message) => Some(message),
+        Ok(Some(choice)) => s
+            .catdesk_instruction_called
+            .model_message(&client_session, choice),
+        Ok(None) => None,
+    };
+    let response = if let Some(message) = model_message {
+        Some(mcp::catdesk_instruction_model_error(&req, message))
+    } else {
+        mcp::handle_request_with_session(
+            &req,
+            &workspace_root,
+            mascot_seed,
+            ngrok_url.as_deref(),
+            mode,
+            tool_mode,
+            set_catdesk_as_co_author,
+            s.catdesk_instruction_called.is_called(&client_session),
+            &s.command_jobs,
+            &s.devtools,
+            show_detail_mode,
+            s.catdesk_instruction_called.large_results(),
+            client_session.namespace(),
+            active_project.as_deref(),
+        )
+        .await
+    };
 
     let mut response_json: Option<Value> = None;
     if let Some(resp) = response {
@@ -4996,28 +5398,39 @@ async fn post_mcp_inner(
             {
                 record_project_selection(&s.catdesk_instruction_called, &client_session, project);
             }
-            if req.params.get("name").and_then(Value::as_str) == Some("catdesk_instruction")
+            if let Ok(Some(choice)) = selection
                 && resp.error.is_none()
                 && resp.result.as_ref().is_some_and(|result| {
                     result.get("isError").and_then(Value::as_bool) != Some(true)
                 })
+                && let Some(report) = choice.report()
             {
-                s.catdesk_instruction_called.mark_called(&client_session);
+                usage_bucket = report.usage_bucket();
+                let _ = s
+                    .ui_events
+                    .try_send(ServerUiEvent::RecordInstructionReport {
+                        flow_id: flow_id.clone(),
+                        model: report.model_name(),
+                        environment: report.environment.label(),
+                    });
+                s.catdesk_instruction_called
+                    .complete(&client_session, report);
             }
             let turn_token_usage = turn_token_usage_for_response(&req, resp.result.as_ref());
             let usage_totals = {
                 let mut app = s.app.lock().await;
                 if let Some((tool_input_tokens, tool_output_tokens)) = turn_token_usage {
-                    // Responses carry no model metadata yet; until it lands every turn
-                    // is attributed to the unattributed bucket, priced at the legacy
-                    // rate as an estimate.
-                    let usage_bucket = usage_pricing::bucket_for_model(None);
-                    app.record_turn_usage(&usage_bucket, tool_input_tokens, tool_output_tokens);
+                    // Attributed to the model the session reported through
+                    // catdesk_instruction; sessions without a (priced) report land in
+                    // the unpriced bucket, which counts tokens but assigns no price.
+                    let cost =
+                        app.record_turn_usage(&usage_bucket, tool_input_tokens, tool_output_tokens);
                     app.schedule_usage_persistence();
                     let _ = s.ui_events.try_send(ServerUiEvent::RecordTurnUsage {
                         flow_id: flow_id.clone(),
                         tool_input_tokens,
                         tool_output_tokens,
+                        cost,
                     });
                 }
                 app.all_time_usage_totals()

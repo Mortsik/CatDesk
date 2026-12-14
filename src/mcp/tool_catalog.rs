@@ -443,11 +443,8 @@ fn catdesk_instruction_tool_descriptor() -> Value {
     json!({
         "name": "catdesk_instruction",
         "title": "Get usage instructions",
-        "description": "Read CatDesk operating guidance. You must call this tool successfully once after CatDesk starts before calling any other CatDesk tool.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {}
-        },
+        "description": "Read CatDesk operating guidance. You must call this tool successfully once after CatDesk starts before calling any other CatDesk tool. Always pass model_id (your model family), variant and environment (the ChatGPT surface you run in); use \"unknown\" for model_id or variant when you do not know it. If your model is not in the model_id list, first call with model_id \"others\" and variant \"unknown\"; CatDesk then asks you to call again with your exact model ID in model_id and variant \"unknown\".",
+        "inputSchema": crate::instruction_model::input_schema(),
         "annotations": { "readOnlyHint": true, "openWorldHint": false, "destructiveHint": false }
     })
 }

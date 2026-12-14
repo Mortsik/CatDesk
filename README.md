@@ -207,7 +207,7 @@ CatDesk's local tools in `multi-tools` mode are:
 
 | Tool                  | Type  | What it does                                                               |
 | --------------------- | ----- | -------------------------------------------------------------------------- |
-| `catdesk_instruction` | Guide | Returns CatDesk usage instructions and render Binagotchy                   |
+| `catdesk_instruction` | Guide | Returns CatDesk usage instructions, renders Binagotchy, and records the model and environment ChatGPT reports (`model_id`, `variant`, `environment`) |
 | `read`                | Read  | Reads one or more text files from the workspace                            |
 | `read_image`          | Read  | Reads a workspace image as native MCP image content for vision analysis    |
 | `search`              | Read  | Searches workspace text with `rg`, `grep`, or built-in search              |
@@ -244,11 +244,36 @@ According to [the blog](<https://help.openai.com/en/articles/11909943-gpt-53-and
 ## Can I roll back to an older CatDesk build?
 
 Not safely after the new binary has run once. Builds since the model-aware
-usage pricing change record usage under an `"unattributed"` bucket in
-`~/.catdesk/config.toml`; older builds panic on any bucket other than
-`"through-gpt-5.6"` when rendering cost totals. If you must downgrade, first
-remove the `unattributed` key from `usageByModel` and from every day in
-`dailyUsageByModel` in that file, then start the old binary.
+usage pricing change record usage under `"unattributed"`, `"unpriced"` and
+`"model:<model>-<variant>"` buckets in `~/.catdesk/config.toml`; older builds
+panic on any bucket other than `"through-gpt-5.6"` when rendering cost totals. If
+you must downgrade, first remove every key except `through-gpt-5.6` from
+`usageByModel` and from every day in `dailyUsageByModel` in that file, then
+start the old binary.
+
+## How does CatDesk know which model a session uses?
+
+`catdesk_instruction` has three required arguments that ChatGPT fills in itself:
+
+| Argument      | Values                                                            |
+| ------------- | ----------------------------------------------------------------- |
+| `model_id`    | `gpt-6.2`, `gpt-6.1`, `gpt-6`, `gpt-5.6`, `unknown`, `others`        |
+| `variant`     | `astra`, `sol`, `terra`, `luna`, `unknown`                          |
+| `environment` | `chat`, `work`, `dot`                                              |
+
+A model that is not listed is reported in two steps: ChatGPT first calls with
+`model_id: "others"`, and CatDesk asks it to call again with the exact model ID in
+`model_id` and `variant: "unknown"`. Only a successful call opens the session and
+stores its report, per session (a single process-wide report outside session
+routing). Because the input schema changed, re-add the connector once so ChatGPT
+sees it.
+
+The tool-token cost estimate (tool input at the model's output rate, tool output at
+its input rate, per 1M tokens) uses the rate of the session's reported model.
+Calls from a session without a reported model, or with a model/variant that has no
+listed rate, are counted but stay unpriced; the TUI shows them as `N/A`
+(`$x+N/A` when mixed with priced usage). Usage recorded before this change under
+`unattributed` keeps its legacy-rate estimate.
 
 ## Can the red CSP button be turned off?
 

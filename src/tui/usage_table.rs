@@ -28,7 +28,7 @@ const LABEL_CELLS: usize = 16;
 const COLUMN_CELLS: [usize; 7] = [6, 6, 6, 6, 6, 11, 12];
 /// Compact view columns: requests, calls, Σ tokens, cost, $/h rate; the
 /// session row appends its duration (16 + 42 + ~9 cells).
-const COMPACT_COLUMN_CELLS: [usize; 5] = [6, 7, 8, 10, 11];
+const COMPACT_COLUMN_CELLS: [usize; 5] = [6, 7, 8, 11, 10];
 const SPARKLINE_DAYS: i64 = 7;
 const SPARKLINE_GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
@@ -78,20 +78,17 @@ pub(crate) fn usage_table_lines(
         .fg(palette.success_fg)
         .add_modifier(Modifier::BOLD);
 
-    // Rolling and session totals only ever hold freshly recorded turns, so the
-    // fallback estimate is the applicable rate for them.
+    // Rolling and session totals are priced per call by the model the session
+    // reported; calls without a priced model are tokens without dollars, and the
+    // $/h rates cover the priced part only.
     let rolling = app.rolling_usage_totals(now_millis, LIVE_USAGE_WINDOW_MS);
-    let rolling_cost_usd =
-        usage_pricing::estimate_usage_cost_usd(&rolling, &usage_pricing::FALLBACK_MODEL_PRICING);
-    let session_cost_usd = usage_pricing::estimate_usage_cost_usd(
-        &app.session_usage_totals,
-        &usage_pricing::FALLBACK_MODEL_PRICING,
-    );
+    let rolling_cost = app.rolling_usage_cost(now_millis, LIVE_USAGE_WINDOW_MS);
+    let session_cost = app.session_usage_cost;
     let (live_per_min, live_per_hour) = session_cost_rates(
-        rolling_cost_usd,
+        rolling_cost.priced_usd,
         Duration::from_millis(LIVE_USAGE_WINDOW_MS as u64),
     );
-    let (_, session_per_hour) = session_cost_rates(session_cost_usd, session_elapsed);
+    let (_, session_per_hour) = session_cost_rates(session_cost.priced_usd, session_elapsed);
 
     if !app.usage_history_visible {
         let headers = [
@@ -111,7 +108,7 @@ pub(crate) fn usage_table_lines(
         let compact_row = |label: &str,
                            requests: Option<u64>,
                            totals: &UsageTotals,
-                           cost_usd: f64,
+                           cost: CostEstimate,
                            per_hour: f64| {
             let cells = [
                 (
@@ -120,7 +117,7 @@ pub(crate) fn usage_table_lines(
                 ),
                 (totals.tool_call_count.to_string(), value_style),
                 (format_token_compact(totals.total_tokens), value_style),
-                (format!("${}", format_usd_short(cost_usd)), cost_style),
+                (format_cost_estimate_usd(cost), cost_style),
                 (format!("${}/h", format_usd_short(per_hour)), cost_style),
             ];
             let mut spans = vec![Span::styled(pad_label(label), label_style)];
@@ -134,7 +131,7 @@ pub(crate) fn usage_table_lines(
             ui_language.text("Session", "工作階段"),
             Some(app.request_count),
             &app.session_usage_totals,
-            session_cost_usd,
+            session_cost,
             session_per_hour,
         );
         session.push(Span::styled(
@@ -147,7 +144,7 @@ pub(crate) fn usage_table_lines(
                 ui_language.text("Now (60s)", "即時 (60 秒)"),
                 None,
                 &rolling,
-                rolling_cost_usd,
+                rolling_cost,
                 live_per_hour,
             )),
             Line::from(session),
@@ -184,19 +181,13 @@ pub(crate) fn usage_table_lines(
             ui_language.text("Last 60s", "最近 60 秒").to_string(),
             None,
             rolling,
-            CostEstimate {
-                priced_usd: rolling_cost_usd,
-                unpriced_tokens: 0,
-            },
+            rolling_cost,
         ),
         UsageRow::new(
             ui_language.text("Session", "工作階段").to_string(),
             Some(app.request_count),
             app.session_usage_totals.clone(),
-            CostEstimate {
-                priced_usd: session_cost_usd,
-                unpriced_tokens: 0,
-            },
+            session_cost,
         ),
         UsageRow::new(
             ui_language.text("Today", "今日").to_string(),

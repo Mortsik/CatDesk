@@ -43,6 +43,7 @@ use commands::{
     handle_start_command,
 };
 
+pub(crate) use instruction::catdesk_instruction_model_error;
 use instruction::{
     catdesk_instruction_required_response_with_show_detail_mode,
     handle_catdesk_instruction_with_show_detail_mode,

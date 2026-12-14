@@ -15,6 +15,7 @@ use crate::tui::logs::{
 use crate::tui::settings::draw_settings;
 use crate::tui::text::terminal_cell_width;
 use crate::tui::text::{format_session_duration, pad_right_to_cell_width, trim_line};
+use crate::usage_pricing::CostEstimate;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use std::collections::HashMap;
@@ -838,7 +839,7 @@ fn main_dashboard_renders_only_latest_active_flow_row() {
         &["tools/call:run_command › echo dashboard".to_string()],
         FlowDirection::Forward,
     );
-    app.record_flow_turn_usage("session:a", 45, 2_100);
+    app.record_flow_turn_usage("session:a", 45, 2_100, CostEstimate::default());
     app.record_flow(
         "session:b",
         &["tools/call:poll_command › job 123".to_string()],
@@ -849,7 +850,12 @@ fn main_dashboard_renders_only_latest_active_flow_row() {
         &["tools/call:search › dashboard status".to_string()],
         FlowDirection::Forward,
     );
-    app.record_flow_turn_usage("session:c", 12, 345);
+    app.record_flow_turn_usage(
+        "session:c",
+        12,
+        345,
+        CostEstimate::for_tool_call("model:gpt-6.2-astra", 12, 345),
+    );
 
     let mut terminal = Terminal::new(TestBackend::new(180, 44)).expect("create terminal");
     let mut log_view = None;
@@ -1101,6 +1107,8 @@ fn usage_table_fits_the_120_column_mascot_layout() {
     // $125 over the session, and 120 partially priced tracked days ($1 each
     // plus an unpriced tail) with 1,029 requests a day.
     app.session_usage_totals.accumulate(0, 25_000_000, 1);
+    app.session_usage_cost =
+        CostEstimate::for_tool_call(super::usage_pricing::FALLBACK_USAGE_BUCKET, 0, 25_000_000);
     let today = crate::state::local_now();
     for back in 200..320 {
         let day = crate::state::local_usage_day_key(today - time::Duration::days(back));
@@ -1198,6 +1206,57 @@ fn usage_table_fits_the_120_column_mascot_layout() {
             "{language:?}: {text}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(workspace);
+}
+
+#[test]
+fn usage_table_prices_live_and_session_rows_by_the_reported_model() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let workspace = std::env::temp_dir().join(format!("catdesk-usage-priced-{unique}"));
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let mut app = AppState::new_for_test(
+        3200,
+        workspace.to_string_lossy().into_owned(),
+        workspace.join("config.toml"),
+    )
+    .expect("create app");
+    app.server_running = true;
+    app.ngrok_running = true;
+    let render = |app: &AppState, label: &str| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("create terminal");
+        terminal
+            .draw(|frame| {
+                draw_ui(
+                    frame,
+                    app,
+                    0,
+                    Duration::from_secs(60),
+                    0,
+                    true,
+                    &mut None,
+                    None,
+                    None,
+                    &HashMap::new(),
+                )
+            })
+            .expect("draw dashboard");
+        usage_cells(&terminal_buffer_text(&terminal), label)
+    };
+    let cost_cell = |cells: Vec<String>| cells[3].clone();
+
+    // Only calls without a priced model: tokens, no dollars.
+    app.record_turn_usage(crate::usage_pricing::UNPRICED_USAGE_BUCKET, 100, 50);
+    assert_eq!(cost_cell(render(&app, "Session")), "N/A");
+    assert_eq!(cost_cell(render(&app, "Now (60s)")), "N/A");
+
+    // GPT-6 Sol: $2 per 1M tokens the model reads (tool results).
+    app.record_turn_usage("model:gpt-6-sol", 0, 1_000_000);
+    assert_eq!(cost_cell(render(&app, "Session")), "$2+N/A");
+    assert_eq!(cost_cell(render(&app, "Now (60s)")), "$2+N/A");
 
     let _ = std::fs::remove_dir_all(workspace);
 }

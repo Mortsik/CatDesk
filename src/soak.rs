@@ -144,7 +144,13 @@ async fn warm_up_instruction_path(root: &Path) {
     std::fs::create_dir_all(&warmup_root).unwrap();
     let (base, _manager, _log, _guard, server) = spawn_soak_server(&warmup_root, None).await;
     let client = reqwest::Client::new();
-    let response = post_tools_call_raw(&client, &base, "catdesk_instruction", json!({})).await;
+    let response = post_tools_call_raw(
+        &client,
+        &base,
+        "catdesk_instruction",
+        json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+    )
+    .await;
     assert_eq!(
         response.status().as_u16(),
         200,
@@ -160,7 +166,13 @@ async fn warm_up_instruction_path(root: &Path) {
 async fn open_instruction_gate(client: &reqwest::Client, base: &str) {
     let mut last: Option<(reqwest::StatusCode, Value)> = None;
     for _ in 0..6 {
-        let response = post_tools_call_raw(client, base, "catdesk_instruction", json!({})).await;
+        let response = post_tools_call_raw(
+            client,
+            base,
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        )
+        .await;
         let status = response.status();
         let instruction = response.json::<Value>().await.expect("gate JSON");
         if status.as_u16() == 200

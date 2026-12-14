@@ -9,6 +9,7 @@ mod devtools;
 mod diagnose;
 mod diagnostics;
 mod handoff;
+mod instruction_model;
 mod job_store;
 #[cfg(target_os = "linux")]
 mod linux_sandbox;

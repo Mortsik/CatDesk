@@ -946,7 +946,9 @@ mod tests {
                 .header("Mcp-Name", tool)
                 .json(
                     &json!({"jsonrpc": "2.0", "id": "secret-tool-id", "method": "tools/call",
-                    "params": {"name": tool, "arguments": {}, "_meta": {
+                    "params": {"name": tool, "arguments": if tool == "catdesk_instruction" {
+                        json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"})
+                    } else { json!({}) }, "_meta": {
                         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                         "io.modelcontextprotocol/clientCapabilities": {}}}}),
                 )
@@ -1249,7 +1251,13 @@ mod tests {
 
         // The instruction gate must be opened for the (anonymous) session
         // before any other tool is accepted.
-        let instruction = post_tools_call(&client, &base, "catdesk_instruction", json!({})).await;
+        let instruction = post_tools_call(
+            &client,
+            &base,
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        )
+        .await;
         // A denied call would carry the gate's structured errorCode.
         assert!(
             instruction["result"]["structuredContent"]["errorCode"].is_null(),
@@ -1339,7 +1347,13 @@ mod tests {
 
         // The instruction gate must be opened for the (anonymous) session
         // before any other tool is accepted.
-        let instruction = post_tools_call(&client, &base, "catdesk_instruction", json!({})).await;
+        let instruction = post_tools_call(
+            &client,
+            &base,
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        )
+        .await;
         // A denied call would carry the gate's structured errorCode.
         assert!(
             instruction["result"]["structuredContent"]["errorCode"].is_null(),
@@ -1533,7 +1547,13 @@ mod tests {
             spawn_deadline_diagnostic_server(&root, Duration::from_millis(1_500)).await;
         let client = reqwest::Client::new();
 
-        let instruction = post_tools_call(&client, &base, "catdesk_instruction", json!({})).await;
+        let instruction = post_tools_call(
+            &client,
+            &base,
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        )
+        .await;
         assert!(
             instruction["result"]["structuredContent"]["errorCode"].is_null(),
             "the gate must open for the anonymous session: {instruction}"
