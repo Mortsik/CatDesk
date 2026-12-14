@@ -218,7 +218,6 @@ pub(crate) fn project_display_label(project: &Path) -> Option<String> {
 
 /// Display label for the workspace root. A root directly inside a home
 /// directory is named for the user, so it gets no label.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn workspace_display_label(workspace: &Path) -> Option<String> {
     if workspace
         .parent()

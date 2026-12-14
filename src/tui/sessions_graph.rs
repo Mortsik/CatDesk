@@ -16,9 +16,6 @@
 //! the server's own session contexts (project, reported model) and
 //! [`sessions_graph_lines`] turns that view into styled lines.
 
-// The dashboard picks this graph up in a later phase.
-#![allow(dead_code)]
-
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::collections::HashMap;
@@ -800,6 +797,27 @@ fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
         break;
     }
     Line::from(spans)
+}
+
+/// Fewest rows that still show the graph usefully: its header, one lane (or
+/// the standalone link), its closing row and the latest tool.
+pub(crate) const MIN_GRAPH_ROWS: usize = 4;
+/// Narrowest area for the standalone link (no sessions) with names written
+/// out as Computer/Web; narrower areas keep the wrapping one-line flow row.
+const MIN_STANDALONE_WIDTH: usize = 28;
+
+/// Whether the graph can be drawn in a `width` x `height` area at its own
+/// minimum: a routed layout when there are sessions, the standalone link
+/// otherwise. Narrower or shorter areas keep the compact flow row, which wraps
+/// instead of clipping.
+pub(crate) fn graph_fits(view: &SessionsGraphView, width: usize, height: usize) -> bool {
+    if height < MIN_GRAPH_ROWS {
+        return false;
+    }
+    if view.sessions.is_empty() {
+        return width >= MIN_STANDALONE_WIDTH;
+    }
+    width >= min_routed_width(view.sessions.len(), plan_rows(height, 2).lane_slots)
 }
 
 /// Draws the sessions graph, then the latest tool and the turn telemetry, in

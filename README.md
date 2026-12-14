@@ -335,6 +335,12 @@ CatDesk does not count:
 
 The loading animation is only a visual effect. ChatGPT Web does not stream partial MCP tool input/output into CatDesk, so the widget animates locally first and then locks to the estimated values when the real tool result arrives.
 
+## What does the dashboard show?
+
+The dashboard has a Status panel (system, activity, usage, performance), a Sessions panel, the Logs and, from 120 columns, the Binagotchy mascot. The Sessions panel draws a graph: each ChatGPT session is a lane from the project it works in (the root of its last explicit `cwd`, or the workspace) through CatDesk to ChatGPT, labelled with the session's short id and the `model · environment` it reported through `catdesk_instruction`. The active lane glows while a request or response is in flight, and the latest tool call and the turn's token telemetry sit under the graph. Terminals too small for the graph fall back to a one-line flow row.
+
+Press `l` to rearrange the panels in the layout editor: drag a title to dock a panel, drag a divider to resize, `l` saves, `Esc` cancels, `r` resets and `a` adds back a hidden panel. The result is saved as `dashboardLayout` in `~/.catdesk/config.toml`; without it the classic layout is used and embeds the graph in the Status panel when there is room. The Sessions panel is still called `router` in that file.
+
 ## What is workspace?
 
 Workspace is the root directory CatDesk is allowed to work in.

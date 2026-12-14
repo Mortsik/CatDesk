@@ -934,10 +934,7 @@ async fn run_tui(
                 .as_ref()
                 .filter(|(_, _, t)| t.elapsed().as_secs() < 2)
                 .map(|(m, pos, _)| (*m, *pos));
-            let has_flow_animation = app
-                .flows
-                .iter()
-                .any(|flow| !flow.anim_queue.is_empty() || flow.closing_started_ms.is_some());
+            let has_flow_animation = tui::flow::has_flow_animation(&app);
             let timed_overlay_active = reveal_remaining.is_some()
                 || !log_secret_revealed_until.is_empty()
                 || toast_ref.is_some();

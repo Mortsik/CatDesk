@@ -26,9 +26,11 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// The TUI's flow id of the session in `namespace`: a domain-separated hash of
-/// the namespace and nothing else, so a namespace names exactly one flow id.
-/// Flow ids exist only in memory (UI lanes and the context store); nothing
-/// persists them, and the namespace cannot be read back from one.
+/// the namespace and nothing else, so a namespace always yields the same flow
+/// id. The reverse holds in practice, not strictly: the id keeps 64 bits of
+/// the digest, so distinct namespaces collide only with negligible
+/// probability. Flow ids exist only in memory (UI lanes and the context
+/// store); nothing persists them, and the namespace cannot be read back.
 pub(crate) fn flow_id_for_namespace(namespace: &str) -> String {
     let mut input = Vec::with_capacity(13 + namespace.len());
     input.extend_from_slice(b"catdesk-flow\0");
@@ -188,9 +190,12 @@ impl SessionContextStore {
                 last_seen: now,
             });
         session.last_seen = now;
-        // A namespace maps to exactly one flow id (the request layer keeps the
-        // namespaces of its id sources disjoint); the latest one named wins, so
-        // a context first created without one is bound when it is named.
+        // The flow id is a function of the namespace (see
+        // `flow_id_for_namespace`), so every request naming this context names
+        // the same one. A header id and a meta namespace string that are equal
+        // are deliberately the same session here, as everywhere else on the
+        // server. A context first created without a flow id is bound when it
+        // is named.
         if let Some(flow_id) = flow_id
             && session.flow_id.as_deref() != Some(flow_id)
         {

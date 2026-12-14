@@ -29,6 +29,14 @@ pub(crate) fn should_display_flow_row(flow: &FlowLane, remote_connected: bool) -
     remote_connected || flow.closing_started_ms.is_some() || !flow.anim_queue.is_empty()
 }
 
+/// Whether any flow lane is in motion (a glow sweeping or a lane closing), so
+/// the dashboard must keep redrawing at the animation cadence.
+pub(crate) fn has_flow_animation(app: &AppState) -> bool {
+    app.flows
+        .iter()
+        .any(|flow| !flow.anim_queue.is_empty() || flow.closing_started_ms.is_some())
+}
+
 pub(crate) fn flow_direction(flow: Option<&FlowLane>, now_millis: u128) -> FlowDirection {
     if let Some(flow) = flow {
         if let Some(seg) = current_anim_segment(flow, now_millis) {

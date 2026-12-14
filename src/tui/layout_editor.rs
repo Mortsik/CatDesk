@@ -32,7 +32,7 @@ pub(crate) const DASHBOARD_PANELS: [Panel; 4] =
 pub(crate) fn dashboard_panel_label(panel: Panel, language: UiLanguage) -> &'static str {
     match panel {
         Panel::Status => language.text("Status", "狀態"),
-        Panel::Router => "Router",
+        Panel::Router => language.text("Sessions", "工作階段"),
         Panel::Logs => language.text("Logs", "紀錄"),
         Panel::Mascot => "Binagotchy",
     }

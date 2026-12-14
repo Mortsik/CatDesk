@@ -923,26 +923,28 @@ fn main_dashboard_renders_only_latest_active_flow_row() {
         .expect("draw flow dashboard");
 
     let text = terminal_buffer_text(&terminal);
-    let flow_rows = text
-        .lines()
-        .filter(|line| line.contains("Your computer"))
-        .collect::<Vec<_>>();
+    // The sessions graph shows every active session as a lane, and only the
+    // latest flow's call and turn telemetry under it.
     assert_eq!(
-        flow_rows.len(),
-        1,
-        "normal status must collapse all active flows into one dashboard row: {flow_rows:?}"
+        text.lines().filter(|line| line.contains('┤')).count(),
+        3,
+        "one lane per active session: {text}"
     );
-    let row = flow_rows[0];
-    for expected in ["ChatGPT Web", "search", "↓REQ 12", "↑RES 345"] {
-        assert!(
-            row.contains(expected),
-            "latest flow row missing {expected}: {row}"
-        );
-    }
+    assert!(!text.contains("Your computer"), "{text}");
+    let tool_rows = text
+        .lines()
+        .filter(|line| line.contains("search"))
+        .collect::<Vec<_>>();
+    assert_eq!(tool_rows.len(), 1, "{text}");
+    let telemetry = text
+        .lines()
+        .find(|line| line.contains("↓REQ 12"))
+        .unwrap_or_else(|| panic!("latest telemetry row missing: {text}"));
+    assert!(telemetry.contains("↑RES 345"), "{telemetry}");
     for stale in ["run_command", "poll_command"] {
         assert!(
-            !row.contains(stale),
-            "latest flow row must not show stale action {stale}: {row}"
+            !text.contains(stale),
+            "the graph must not show stale action {stale}: {text}"
         );
     }
 
@@ -1219,8 +1221,8 @@ fn usage_table_fits_the_120_column_mascot_layout() {
             assert!(tracked.contains(expected), "{language:?}: {tracked}");
         }
         assert!(
-            text.contains(language.text("Your computer", "你 的 電 腦")),
-            "the flow row must still fit: {text}"
+            text.contains("┤ CatDesk ├"),
+            "the sessions graph must still fit: {text}"
         );
     }
 
@@ -2704,7 +2706,7 @@ mod dashboard_layout_wiring {
             assert_eq!(flow_row.len(), 1, "{case}");
             assert!((router.y..router.bottom()).contains(&flow_row[0]), "{case}");
             assert!(frame.text.contains("Fixture log line"), "{case}");
-            assert!(frame.text.contains(" Router "), "{case}");
+            assert!(frame.text.contains(" Sessions "), "{case}");
         }
         assert_eq!(saved, tiled_default());
 
@@ -2778,7 +2780,7 @@ mod dashboard_layout_wiring {
         assert!(frame.text.contains("What to do next?"), "{}", frame.text);
         assert!(!frame.view.available);
         assert!(frame.view.tiled.is_none());
-        assert!(!frame.text.contains(" Router "), "{}", frame.text);
+        assert!(!frame.text.contains(" Sessions "), "{}", frame.text);
         assert!(!frame.text.contains("[l] Layout"), "{}", frame.text);
         // Same as without any saved layout.
         let plain = render(&app, 120, 40, None, None);
@@ -2872,7 +2874,7 @@ mod dashboard_layout_wiring {
         assert_eq!(editor.hidden_panels(), vec![Panel::Router]);
         let frame = render(&app, 122, 42, None, Some(&editor));
         assert!(frame.view.panel(Panel::Router).is_none());
-        assert!(!frame.text.contains(" Router "), "{}", frame.text);
+        assert!(!frame.text.contains(" Sessions "), "{}", frame.text);
         assert!(
             frame.text.contains("Fixture log line"),
             "hiding logs panel must not matter"
@@ -2893,7 +2895,7 @@ mod dashboard_layout_wiring {
         assert!(editor.add_panel_menu);
         let menu = render(&app, 122, 42, None, Some(&editor));
         assert!(
-            menu.text.contains("Add panel") && menu.text.contains("[1] Router"),
+            menu.text.contains("Add panel") && menu.text.contains("[1] Sessions"),
             "{}",
             menu.text
         );
@@ -3113,6 +3115,250 @@ mod dashboard_layout_wiring {
         DashboardPreference::Tiled(layout)
     }
 
+    /// Adds `count` active sessions; the first works in project "repo-a".
+    fn add_sessions(app: &mut AppState, count: usize) {
+        use crate::session_context::SessionRef;
+        use crate::state::FlowDirection;
+        for index in 0..count {
+            let flow_id = format!(
+                "session:{:016x}",
+                0x9e37_79b9_u64.wrapping_mul(index as u64 + 1)
+            );
+            app.record_flow(
+                &flow_id,
+                &["tools/call:read".to_string()],
+                FlowDirection::Forward,
+            );
+            if index == 0 {
+                app.session_contexts.set_active_project(
+                    SessionRef {
+                        namespace: Some(flow_id.as_str()),
+                        flow_id: Some(flow_id.as_str()),
+                    },
+                    std::path::PathBuf::from("/work/repo-a"),
+                );
+            }
+        }
+    }
+
+    fn lane_row_count(text: &str) -> usize {
+        text.lines().filter(|line| line.contains('┤')).count()
+    }
+
+    #[test]
+    fn classic_default_embeds_the_sessions_graph_when_the_status_panel_has_room() {
+        for (width, height) in [(180u16, 44u16), (120, 40), (80, 24)] {
+            for sessions in [0usize, 1, 3] {
+                let (mut app, workspace) = app("classic-graph");
+                add_sessions(&mut app, sessions);
+                let frame = render(&app, width, height, None, None);
+                let case = format!("{width}x{height} sessions={sessions}\n{}", frame.text);
+                // The status tail is never given up for the graph.
+                assert!(frame.text.contains("PERF"), "{case}");
+                assert!(frame.text.contains("HOST"), "{case}");
+                if height >= 40 {
+                    // Room: the graph, with a lane per session under the status rows.
+                    assert_eq!(lane_row_count(&frame.text), sessions, "{case}");
+                    assert!(
+                        frame.text.contains("MCP") && frame.text.contains("NGROK"),
+                        "{case}"
+                    );
+                    if sessions > 0 {
+                        assert!(frame.text.contains("┤ CatDesk ├"), "{case}");
+                        assert!(frame.text.contains("repo-a"), "{case}");
+                        assert!(frame.text.contains("read"), "{case}");
+                    } else {
+                        assert!(frame.text.contains("Your computer"), "{case}");
+                        assert!(frame.text.contains("awaiting connection"), "{case}");
+                    }
+                    // Nothing leaks out of the status panel: the graph sits above the keys box.
+                    let graph_row = frame
+                        .text
+                        .lines()
+                        .position(|line| line.contains("NGROK") && !line.contains("MCP ×"))
+                        .expect("graph header row") as u16;
+                    let keys_row = frame
+                        .text
+                        .lines()
+                        .position(|line| line.contains(" Keys "))
+                        .expect("keys box") as u16;
+                    assert!(graph_row < keys_row, "{case}");
+                } else {
+                    // A short terminal keeps the old behaviour: no graph.
+                    assert_eq!(lane_row_count(&frame.text), 0, "{case}");
+                }
+                let _ = std::fs::remove_dir_all(workspace);
+            }
+        }
+    }
+
+    /// The one-line flow row: both endpoints on the lane's own line.
+    fn flow_row_of(text: &str) -> bool {
+        text.lines()
+            .any(|line| line.contains("Your computer") && line.contains("ChatGPT Web"))
+    }
+
+    #[test]
+    fn classic_graph_is_the_first_thing_to_shrink_then_the_flow_row_stays() {
+        // Walk the status panel from tall to short: PERF/HOST never go, the
+        // graph disappears before the single flow row, and the row before nothing.
+        let (app, workspace) = app("classic-shrink");
+        let mut seen_graph = false;
+        let mut seen_flow_row = false;
+        let mut seen_neither = false;
+        let body_height = render(&app, 120, 44, None, None).view.body.height;
+        for status_height in (11..=30u16).rev() {
+            let Some(saved) = DashboardPreference::classic_from_height(body_height, status_height)
+            else {
+                continue;
+            };
+            let frame = render(&app, 120, 44, Some(&saved), None);
+            let case = format!("status={status_height}\n{}", frame.text);
+            assert!(
+                frame.text.contains("PERF") && frame.text.contains("HOST"),
+                "{case}"
+            );
+            // The graph has its own telemetry row; the flow row carries the
+            // call on the lane's line.
+            let graph = frame.text.contains("↓REQ -- ↑RES");
+            let flow_row = flow_row_of(&frame.text) && !graph;
+            // A layout without the graph keeps the one-line row, and the
+            // states are ordered: graph, then row, then nothing.
+            if graph {
+                assert!(!seen_flow_row && !seen_neither, "{case}");
+                seen_graph = true;
+            } else if flow_row {
+                assert!(!seen_neither, "{case}");
+                seen_flow_row = true;
+            } else {
+                seen_neither = true;
+            }
+        }
+        assert!(seen_graph && seen_flow_row && seen_neither);
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn tiled_sessions_panel_draws_the_graph_and_falls_back_below_its_minimum() {
+        let body = Rect::new(0, 3, 122, 36);
+        let (mut app, workspace) = app("tiled-sessions");
+        add_sessions(&mut app, 3);
+        for requested in [29u16, 40, 80] {
+            let saved = tiled_with_router_width(body, requested);
+            let frame = render(&app, 122, 42, Some(&saved), None);
+            let router = frame.view.panel(Panel::Router).expect("router panel");
+            let case = format!("router={}\n{}", router.width, frame.text);
+            assert!(frame.text.contains(" Sessions "), "{case}");
+            assert!(!frame.text.contains(" Router "), "{case}");
+            let rows = router_rows(&frame, router);
+            // Whatever is drawn stays inside the panel.
+            assert!(
+                rows.iter()
+                    .all(|row| row.chars().count() == usize::from(router.width)),
+                "{case}"
+            );
+            let inner = rows.join("\n");
+            if router.width < 40 {
+                // Below the graph's routed minimum: the wrapped compact path
+                // (Computer/Web/PC lane, then the call), no routed box.
+                assert!(!inner.contains("CatDesk"), "{case}");
+                assert!(squash(&inner).contains("read"), "{case}");
+                assert!(inner.contains("Web"), "{case}");
+            } else {
+                // The panel may be too short for every lane; the rest fold into "+N".
+                let lanes = lane_row_count(&inner);
+                assert!(lanes >= 1, "{case}");
+                assert!(
+                    lanes == 3 || inner.contains(&format!("+{}", 3 - lanes)),
+                    "{case}"
+                );
+                assert!(
+                    inner.contains("CatDesk") && inner.contains("read"),
+                    "{case}"
+                );
+                if router.width >= 80 {
+                    assert!(
+                        inner.contains("repo-a") && inner.contains("Project"),
+                        "{case}"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn sessions_panel_is_localised_and_keeps_the_router_config_name() {
+        let body = Rect::new(0, 3, 122, 36);
+        let (mut app, workspace) = app("tiled-sessions-zh");
+        app.ui_language = UiLanguage::TraditionalChinese;
+        add_sessions(&mut app, 2);
+        let saved = tiled_with_router_width(body, 80);
+        let frame = render(&app, 122, 42, Some(&saved), None);
+        let router = frame.view.panel(Panel::Router).expect("router panel");
+        let squashed = squash(&frame.text);
+        assert!(squashed.contains("工作階段"), "{}", frame.text);
+        assert!(!frame.text.contains("Router"), "{}", frame.text);
+        let panel = squash(&router_rows(&frame, router).join("\n"));
+        assert!(
+            panel.contains("專案") && panel.contains("CatDesk"),
+            "{}",
+            frame.text
+        );
+        // The saved layout still names the panel "router".
+        let DashboardPreference::Tiled(layout) = &saved else {
+            unreachable!()
+        };
+        assert!(
+            serde_json::to_string(layout).unwrap().contains("router"),
+            "saved layouts must keep the panel's config name"
+        );
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn a_glowing_lane_keeps_the_dashboard_redrawing_at_the_animation_cadence() {
+        use crate::state::FlowDirection;
+        use crate::tui::flow::has_flow_animation;
+        let (mut app, workspace) = app("glow-redraw");
+        let interval = crate::dashboard_redraw_interval;
+        // Idle: nothing glows, the dashboard ticks slowly.
+        assert!(!has_flow_animation(&app));
+        assert_eq!(
+            interval(has_flow_animation(&app), false, 1, 50, false, false),
+            crate::UI_IDLE_REDRAW_INTERVAL
+        );
+        // A request lights the lane: redraw at the animation cadence.
+        add_sessions(&mut app, 2);
+        assert!(has_flow_animation(&app));
+        assert_eq!(
+            interval(has_flow_animation(&app), false, 1, 50, false, false),
+            crate::UI_POLL_INTERVAL
+        );
+        // The graph draws while the queue holds the sweep (its glow follows the
+        // same flow animation the redraw cadence above is tied to).
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let view = crate::tui::sessions_graph::SessionsGraphView::pull(&app, now);
+        let lines = crate::tui::sessions_graph::sessions_graph_lines(&view, 100, 12, now);
+        assert!(!lines.is_empty());
+        // A closing lane keeps animating until it is gone.
+        let (mut closing, closing_workspace) = self::app("glow-closing");
+        closing.record_flow(
+            "session:a",
+            &["tools/call:read".to_string()],
+            FlowDirection::Forward,
+        );
+        closing.flows[0].anim_queue.clear();
+        assert!(!has_flow_animation(&closing));
+        closing.begin_flow_close("session:a");
+        assert!(has_flow_animation(&closing));
+        let _ = std::fs::remove_dir_all(workspace);
+        let _ = std::fs::remove_dir_all(closing_workspace);
+    }
+
     #[test]
     fn router_flow_fits_every_width_the_layout_allows() {
         use crate::state::FlowDirection;
@@ -3140,6 +3386,20 @@ mod dashboard_layout_wiring {
                         router.width, frame.text
                     );
                     let rows = router_rows(&frame, router);
+                    if rows.iter().any(|row| row.contains("CatDesk")) {
+                        // Wide enough for the routed sessions graph: its
+                        // header, box and the call are inside the panel.
+                        assert!(active, "{case}");
+                        let flat = squash(&rows.join("\n"));
+                        assert!(flat.contains("NGROK") || flat.contains("N"), "{case}");
+                        assert!(flat.contains("read"), "{case}");
+                        assert!(
+                            rows.iter()
+                                .all(|row| row.chars().count() == usize::from(router.width)),
+                            "{case}"
+                        );
+                        continue;
+                    }
                     // The lane row ends in the (possibly shortened) right
                     // endpoint, fully visible inside the panel.
                     let lane_row = rows
@@ -3253,6 +3513,15 @@ mod dashboard_layout_wiring {
             // Tall router: the whole name, wrapped, with nothing cut.
             let saved = tiled_with_router_width(body, requested);
             let frame = render(&app, 122, 42, Some(&saved), None);
+            if flat(&frame).contains("CatDesk") {
+                // Wide enough for the routed graph: its tool line is trimmed
+                // to the graph's columns with an ellipsis, never mid-glyph.
+                let graph = flat(&frame);
+                assert!(!graph.contains(tool), "{requested}\n{}", frame.text);
+                assert!(graph.contains("search_workspace_files"), "{requested}");
+                assert!(graph.contains("..."), "{requested}");
+                continue;
+            }
             assert!(flat(&frame).contains(tool), "{requested}\n{}", frame.text);
 
             // Shortest router (4 content rows): lane plus a shortened call.
@@ -3455,7 +3724,7 @@ mod dashboard_layout_wiring {
         };
         let (bright, bright_border, bright_text) = sample(&editor, now);
         let (dim, dim_border, dim_text) = sample(&editor, next);
-        for title in ["[ Status ]", "[ Router ]", "[ Logs ]"] {
+        for title in ["[ Status ]", "[ Sessions ]", "[ Logs ]"] {
             assert!(bright.contains(title) && dim.contains(title), "{bright}");
         }
         assert_ne!(bright_border, dim_border, "only the brackets pulse");
@@ -3484,7 +3753,7 @@ mod dashboard_layout_wiring {
             "[r]還原",
             "[狀態]",
             "[紀錄]",
-            "[Router]",
+            "[工作階段]",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
@@ -3499,7 +3768,7 @@ mod dashboard_layout_wiring {
         editor.key(&frame.view, KeyCode::Char('a'), None);
         let menu = squash(&render(&app, 140, 42, None, Some(&editor)).text);
         assert!(
-            menu.contains("加回面板") && menu.contains("[1]Router") && menu.contains("[Esc]返回"),
+            menu.contains("加回面板") && menu.contains("[1]工作階段") && menu.contains("[Esc]返回"),
             "{menu}"
         );
 

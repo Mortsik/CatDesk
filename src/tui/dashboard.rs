@@ -21,6 +21,7 @@ use crate::tui::layout_editor::{
 };
 use crate::tui::logs::MCP_URL_MASK;
 use crate::tui::logs::{LogView, localize_log_message, mask_secret_log_message, wrap_log_message};
+use crate::tui::sessions_graph::{SessionsGraphView, graph_fits, sessions_graph_lines};
 use crate::tui::text::{
     mcp_url_reveal_bar_segments, mcp_url_reveal_seconds, pad_right_to_cell_width,
     terminal_cell_width, trim_line, wrap_spans,
@@ -28,6 +29,9 @@ use crate::tui::text::{
 use crate::tui::usage_table::usage_table_lines;
 
 pub(crate) const STATUS_PANEL_HEIGHT: u16 = TUI_MASCOT_BLOCK_HEIGHT + 6;
+/// Rows the classic status panel grows by on the dashboard so the sessions
+/// graph fits under the status text when the terminal is tall enough.
+const SESSIONS_GRAPH_EXTRA_HEIGHT: u16 = 4;
 pub(crate) const STATUS_LABEL_WIDTH: usize = 13;
 /// The one-line status flow row cuts the call name here.
 const STATUS_CALL_CELLS: usize = 36;
@@ -380,8 +384,9 @@ fn compact_router_lines(
     lines
 }
 
-/// The Router panel. For now it shows the flow row; the content is its own
-/// function so a richer view can replace it without touching the layout.
+/// The Router panel, shown as "Sessions": the sessions graph when it fits,
+/// else the compact flow row. The internal panel name stays `Router` (and its
+/// config value `router`) so saved layouts keep working.
 fn draw_router_panel(
     f: &mut Frame,
     area: Rect,
@@ -391,7 +396,7 @@ fn draw_router_panel(
     visible_flow_count: u16,
 ) {
     let block = Block::default()
-        .title(" Router ")
+        .title(app.ui_language.text(" Sessions ", " 工作階段 "))
         .borders(Borders::ALL)
         .border_type(palette.border_type)
         .border_style(Style::default().fg(palette.border_fg));
@@ -405,6 +410,12 @@ fn draw_router_panel(
     }
     let width = usize::from(content.width);
     let language = app.ui_language;
+    let graph = SessionsGraphView::pull(app, now_millis);
+    if graph_fits(&graph, width, usize::from(content.height)) {
+        let lines = sessions_graph_lines(&graph, content.width, content.height, now_millis);
+        f.render_widget(Paragraph::new(lines), content);
+        return;
+    }
     let full_labels = FlowLabels::full(language);
     let Some(full) = dashboard_flow_row(
         app,
@@ -494,7 +505,13 @@ pub(crate) fn draw_ui(
     let logs_min_height = if show_guide { 3 } else { 5 };
     let max_status_height = area.height.saturating_sub(6 + logs_min_height).max(17);
     // Keep the main panel deterministic: mascot size must not drive layout.
-    let default_status_height = STATUS_PANEL_HEIGHT.min(max_status_height);
+    let default_status_height = (STATUS_PANEL_HEIGHT
+        + if show_dashboard {
+            SESSIONS_GRAPH_EXTRA_HEIGHT
+        } else {
+            0
+        })
+    .min(max_status_height);
 
     // The header sits on top and the keys box below the body; a classic
     // layout moves the keys box between the status and the logs instead.
@@ -780,27 +797,40 @@ pub(crate) fn draw_ui(
         status_lines.extend(section);
     }
 
-    let flow_row = dashboard_flow_row(
-        app,
-        &palette,
-        now_millis,
-        visible_flow_count,
-        &FlowLabels::full(ui_language),
-        FLOW_ROW_CELLS,
-        STATUS_CALL_CELLS,
-    );
-    let visible_flow_slots = if show_flow_in_status {
-        status_content_height.saturating_sub(status_lines.len() + 1) / flow_block_lines.max(1)
+    // The block under the status rows: the sessions graph when the room left
+    // fits it (it is the first thing to shrink: the status rows and PERF/HOST
+    // were laid out above and never give way to it), else the one-line flow row.
+    let block_room = if show_flow_in_status {
+        status_content_height.saturating_sub(status_lines.len() + 1)
     } else {
         0
     };
 
     // Screen row where the flow block starts, for the classic layout editor.
     let mut classic_router_start = None;
-    if show_flow_in_status && visible_flow_slots > 0 {
+    if show_flow_in_status && block_room >= flow_block_lines {
         classic_router_start = Some(status_content.y.saturating_add(status_lines.len() as u16));
         status_lines.push(Line::from(""));
-        status_lines.extend(flow_row.map(|row| row.line()));
+        let graph = SessionsGraphView::pull(app, now_millis);
+        if graph_fits(&graph, status_width, block_room) {
+            status_lines.extend(sessions_graph_lines(
+                &graph,
+                status_content.width,
+                block_room as u16,
+                now_millis,
+            ));
+        } else {
+            let flow_row = dashboard_flow_row(
+                app,
+                &palette,
+                now_millis,
+                visible_flow_count,
+                &FlowLabels::full(ui_language),
+                FLOW_ROW_CELLS,
+                STATUS_CALL_CELLS,
+            );
+            status_lines.extend(flow_row.map(|row| row.line()));
+        }
     }
 
     if let Some(flow) = bootstrap_status_flow {
