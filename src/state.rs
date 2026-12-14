@@ -387,6 +387,10 @@ pub struct AppConfig {
     pub set_catdesk_as_co_author: bool,
     #[serde(default)]
     pub handoff_enabled: bool,
+    /// Runs run_command/start_command inside the Linux bubblewrap sandbox.
+    /// Missing in older configs means enabled: confinement stays the default.
+    #[serde(default = "default_sandbox_enabled")]
+    pub sandbox_enabled: bool,
     pub theme: String,
     pub mode: Mode,
     pub tool_mode: ToolMode,
@@ -401,6 +405,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub daily_request_counts: DailyRequestCounts,
     pub selected_browser: Option<DetectedBrowser>,
+}
+
+fn default_sandbox_enabled() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -420,6 +428,7 @@ impl Default for AppConfig {
             partner_binagotchy_seed: None,
             set_catdesk_as_co_author: false,
             handoff_enabled: false,
+            sandbox_enabled: true,
             theme: theme::DEFAULT_THEME_ID.to_string(),
             mode: Mode::Both,
             tool_mode: ToolMode::MultiTools,
@@ -832,6 +841,18 @@ pub fn load_app_config() -> std::io::Result<AppConfig> {
     AppConfig::load_from_path(&app_config_path()?)
 }
 
+/// The command sandbox setting in effect for a config result: an unreadable
+/// or invalid config keeps the shipped default, sandboxed.
+pub(crate) fn sandbox_enabled_from(config: std::io::Result<AppConfig>) -> bool {
+    config.map_or(true, |config| config.sandbox_enabled)
+}
+
+/// Reads the sandbox setting straight from disk, never from a cache: a
+/// cached copy could outlive a config that stopped being readable.
+pub(crate) fn sandbox_enabled_at(path: &Path) -> bool {
+    sandbox_enabled_from(AppConfig::load_from_path(path))
+}
+
 pub fn load_ngrok_authtoken() -> std::io::Result<Option<String>> {
     Ok(load_app_config()?.ngrok_authtoken)
 }
@@ -1231,6 +1252,8 @@ impl AppState {
         config.partner_binagotchy_seed = self.partner_binagotchy_seed.clone();
         config.set_catdesk_as_co_author = self.set_catdesk_as_co_author;
         config.handoff_enabled = self.handoff_enabled;
+        // sandboxEnabled is deliberately not copied from memory: the copy on
+        // disk is what commands use, and only save_sandbox_enabled writes it.
         config.theme = self.theme.clone();
         config.mode = self.mode;
         config.tool_mode = self.tool_mode;
@@ -1270,6 +1293,19 @@ impl AppState {
             );
         }
         result
+    }
+
+    /// The sandbox setting production commands will actually use, read from
+    /// disk: there is no in-memory copy that could drift from it.
+    pub(crate) fn effective_sandbox_enabled(&self) -> bool {
+        sandbox_enabled_at(&self.config_path)
+    }
+
+    /// Saves only `sandboxEnabled`, leaving every other key as it is on disk.
+    pub(crate) fn save_sandbox_enabled(&self, enabled: bool) -> std::io::Result<()> {
+        update_app_config_at_path(&self.config_path, |config| {
+            config.sandbox_enabled = enabled;
+        })
     }
 
     pub fn persist_state_with_log(&mut self) {
@@ -1966,6 +2002,10 @@ mod tests {
         assert!(matches!(app.show_detail_mode, ShowDetailMode::Collapsed));
         assert!(app.set_catdesk_as_co_author);
         assert!(!app.handoff_enabled);
+        assert!(
+            app.effective_sandbox_enabled(),
+            "a config without sandboxEnabled keeps the sandbox on"
+        );
         assert_eq!(
             app.partner_binagotchy_seed.as_deref(),
             Some("00000000000000ff")
@@ -2175,6 +2215,46 @@ toolCallCount = 1
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir(workspace);
+    }
+
+    #[test]
+    fn persist_state_keeps_the_sandbox_setting_that_is_on_disk() {
+        let workspace =
+            std::env::temp_dir().join(format!("catdesk-config-sandbox-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).expect("create temp workspace");
+        let config_path = workspace.join(APP_CONFIG_FILE_NAME);
+        let mut app = AppState::from_config_path(
+            8787,
+            workspace.to_string_lossy().into_owned(),
+            config_path.clone(),
+        )
+        .expect("create app state");
+        assert!(app.effective_sandbox_enabled());
+
+        // The setting changes on disk while this AppState stays alive; an
+        // unrelated save must neither re-enable nor re-disable it.
+        for enabled in [false, true, false] {
+            update_app_config_at_path(&config_path, |config| config.sandbox_enabled = enabled)
+                .expect("change sandbox on disk");
+            app.theme = if enabled {
+                "neon".into()
+            } else {
+                "concise".into()
+            };
+            app.persist_state().expect("persist unrelated state");
+            assert_eq!(sandbox_enabled_at(&config_path), enabled);
+            assert_eq!(app.effective_sandbox_enabled(), enabled);
+        }
+
+        app.save_sandbox_enabled(true).expect("save sandbox only");
+        let saved = AppConfig::load_from_path(&config_path).expect("load config");
+        assert!(saved.sandbox_enabled);
+        assert_eq!(
+            saved.theme, "concise",
+            "other keys stay as they were on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(workspace);
     }
 
     #[test]

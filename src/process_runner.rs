@@ -400,11 +400,13 @@ fn shell_command(
     command: &str,
     workspace_root: &Path,
     cwd: &Path,
+    sandbox_enabled: bool,
 ) -> io::Result<PreparedShellCommand> {
     #[cfg(windows)]
     {
         let _ = workspace_root;
         let _ = cwd;
+        let _ = sandbox_enabled;
         let mut shell = Command::new("powershell.exe");
         shell
             .arg("-NoLogo")
@@ -425,34 +427,72 @@ fn shell_command(
     #[cfg(all(not(windows), not(target_os = "linux")))]
     {
         let _ = workspace_root;
-        let _ = cwd;
-        let mut shell = Command::new("/bin/bash");
-        shell.arg("-c").arg(command);
-        Ok(PreparedShellCommand {
-            command: shell,
-            cwd: cwd.to_path_buf(),
-            cleanup_dir: None,
-            scope: None,
-        })
+        let _ = sandbox_enabled;
+        Ok(direct_bash_command(command, cwd))
     }
 
     #[cfg(all(target_os = "linux", not(test)))]
     {
-        prepare_linux_sandbox_command(command, workspace_root, cwd)
+        production_linux_shell_command(command, workspace_root, cwd, sandbox_enabled)
     }
 
+    // The test build keeps a plain shell either way; the real sandbox is
+    // driven explicitly through `SandboxMode::Forced`.
     #[cfg(all(target_os = "linux", test))]
     {
         let _ = workspace_root;
-        let _ = cwd;
-        let mut shell = Command::new("/bin/bash");
-        shell.arg("-c").arg(command);
-        Ok(PreparedShellCommand {
-            command: shell,
-            cwd: cwd.to_path_buf(),
-            cleanup_dir: None,
-            scope: None,
-        })
+        let _ = sandbox_enabled;
+        Ok(direct_bash_command(command, cwd))
+    }
+}
+
+/// Production Linux follows the operator's `sandboxEnabled` setting
+/// (upstream d0ca9156): enabled runs bubblewrap plus the memory scope,
+/// disabled runs /bin/bash directly with no confinement and no memory cap.
+#[cfg(target_os = "linux")]
+fn production_linux_shell_command(
+    command: &str,
+    workspace_root: &Path,
+    cwd: &Path,
+    sandbox_enabled: bool,
+) -> io::Result<PreparedShellCommand> {
+    if sandbox_enabled {
+        prepare_linux_sandbox_command(command, workspace_root, cwd)
+    } else {
+        Ok(direct_bash_command(command, cwd))
+    }
+}
+
+#[cfg(unix)]
+fn direct_bash_command(command: &str, cwd: &Path) -> PreparedShellCommand {
+    let mut shell = Command::new("/bin/bash");
+    shell.arg("-c").arg(command);
+    PreparedShellCommand {
+        command: shell,
+        cwd: cwd.to_path_buf(),
+        cleanup_dir: None,
+        scope: None,
+    }
+}
+
+/// How one shell command is confined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SandboxMode {
+    /// Follow the operator's `sandboxEnabled` setting.
+    Configured(bool),
+    /// Tests only: run the real Linux sandbox even in the test build.
+    #[cfg(all(target_os = "linux", test))]
+    Forced,
+}
+
+impl SandboxMode {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    fn sandbox_enabled(self) -> bool {
+        match self {
+            Self::Configured(enabled) => enabled,
+            #[cfg(all(target_os = "linux", test))]
+            Self::Forced => true,
+        }
     }
 }
 
@@ -545,8 +585,14 @@ fn spawn_shell_command_blocking(
     command: &str,
     workspace_root: &Path,
     cwd: &Path,
+    sandbox_enabled: bool,
 ) -> io::Result<SpawnedProcess> {
-    spawn_prepared_shell_command(shell_command(command, workspace_root, cwd)?)
+    spawn_prepared_shell_command(shell_command(
+        command,
+        workspace_root,
+        cwd,
+        sandbox_enabled,
+    )?)
 }
 
 #[cfg(target_os = "linux")]
@@ -554,14 +600,12 @@ async fn prepare_linux_command_async(
     command: String,
     workspace_root: PathBuf,
     cwd: PathBuf,
-    force_sandbox: bool,
+    sandbox: SandboxMode,
 ) -> io::Result<PreparedShellCommand> {
-    tokio::task::spawn_blocking(move || {
-        if force_sandbox {
-            prepare_linux_sandbox_command(&command, &workspace_root, &cwd)
-        } else {
-            shell_command(&command, &workspace_root, &cwd)
-        }
+    tokio::task::spawn_blocking(move || match sandbox {
+        SandboxMode::Configured(enabled) => shell_command(&command, &workspace_root, &cwd, enabled),
+        #[cfg(test)]
+        SandboxMode::Forced => prepare_linux_sandbox_command(&command, &workspace_root, &cwd),
     })
     .await
     .map_err(|error| io::Error::other(format!("command preparation task failed: {error}")))?
@@ -577,7 +621,7 @@ async fn spawn_linux_sandboxed_for_test(
         command.to_owned(),
         workspace_root.to_path_buf(),
         cwd.to_path_buf(),
-        true,
+        SandboxMode::Forced,
     )
     .await?;
     // bwrap --die-with-parent must be spawned by a runtime worker that lives
@@ -585,23 +629,32 @@ async fn spawn_linux_sandboxed_for_test(
     spawn_prepared_shell_command(prepared)
 }
 
+/// Spawn `command` under CatDesk's process ownership. `sandbox_enabled` is the
+/// operator's setting; it only changes anything on production Linux.
 pub async fn spawn_shell_command(
     command: &str,
     workspace_root: &Path,
     cwd: &Path,
+    sandbox_enabled: bool,
 ) -> io::Result<SpawnedProcess> {
-    spawn_shell_command_with_mode(command, workspace_root, cwd, false).await
+    spawn_shell_command_with_mode(
+        command,
+        workspace_root,
+        cwd,
+        SandboxMode::Configured(sandbox_enabled),
+    )
+    .await
 }
 
-/// [`spawn_shell_command`] with `force_sandbox`, mirroring
-/// [`prepare_linux_command_async`]: production Linux is always sandboxed,
-/// while the test build normally prepares a plain shell and needs the flag to
-/// exercise the real sandbox — including its scoped-launch retry — hermetically.
+/// [`spawn_shell_command`] with an explicit [`SandboxMode`], mirroring
+/// [`prepare_linux_command_async`]: the test build normally prepares a plain
+/// shell and needs `SandboxMode::Forced` to exercise the real sandbox —
+/// including its scoped-launch retry — hermetically.
 async fn spawn_shell_command_with_mode(
     command: &str,
     workspace_root: &Path,
     cwd: &Path,
-    force_sandbox: bool,
+    sandbox: SandboxMode,
 ) -> io::Result<SpawnedProcess> {
     // Operator-only actions are denied before spawn so the explanation lands
     // in the command's own error channel (see command_policy for the why).
@@ -614,7 +667,7 @@ async fn spawn_shell_command_with_mode(
             command.to_owned(),
             workspace_root.to_path_buf(),
             cwd.to_path_buf(),
-            force_sandbox,
+            sandbox,
         )
         .await?;
         // On Linux the prepared command is bwrap --die-with-parent in
@@ -626,12 +679,12 @@ async fn spawn_shell_command_with_mode(
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = force_sandbox;
+        let sandbox_enabled = sandbox.sandbox_enabled();
         let command = command.to_owned();
         let workspace_root = workspace_root.to_path_buf();
         let cwd = cwd.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            spawn_shell_command_blocking(&command, &workspace_root, &cwd)
+            spawn_shell_command_blocking(&command, &workspace_root, &cwd, sandbox_enabled)
         })
         .await
         .map_err(|error| io::Error::other(format!("command spawn task failed: {error}")))?
@@ -735,6 +788,7 @@ pub async fn run_shell_command(
     command: &str,
     workspace_root: &Path,
     cwd: &Path,
+    sandbox_enabled: bool,
     timeout_ms: u64,
     max_capture_bytes: usize,
 ) -> ProcessRunResult {
@@ -744,12 +798,12 @@ pub async fn run_shell_command(
         cwd,
         timeout_ms,
         max_capture_bytes,
-        false,
+        SandboxMode::Configured(sandbox_enabled),
     )
     .await
 }
 
-/// [`run_shell_command`] with `force_sandbox`, so tests can drive the real
+/// [`run_shell_command`] with `SandboxMode::Forced`, so tests can drive the real
 /// Linux sandbox (and its scoped-launch retry) through the same pipeline the
 /// production `run_shell_command` uses.
 #[cfg(all(target_os = "linux", test))]
@@ -766,7 +820,7 @@ async fn run_sandboxed_shell_command_for_test(
         cwd,
         timeout_ms,
         max_capture_bytes,
-        true,
+        SandboxMode::Forced,
     )
     .await
 }
@@ -777,25 +831,24 @@ async fn run_shell_command_with_mode(
     cwd: &Path,
     timeout_ms: u64,
     max_capture_bytes: usize,
-    force_sandbox: bool,
+    sandbox: SandboxMode,
 ) -> ProcessRunResult {
     let started = Instant::now();
-    let process =
-        match spawn_shell_command_with_mode(command, workspace_root, cwd, force_sandbox).await {
-            Ok(process) => process,
-            Err(error) => {
-                return ProcessRunResult {
-                    stdout: String::new(),
-                    stderr: format!("Failed to execute: {error}"),
-                    success: false,
-                    exit_code: Some(EXIT_CODE_INTERNAL_ERROR),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    timed_out: false,
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                };
-            }
-        };
+    let process = match spawn_shell_command_with_mode(command, workspace_root, cwd, sandbox).await {
+        Ok(process) => process,
+        Err(error) => {
+            return ProcessRunResult {
+                stdout: String::new(),
+                stderr: format!("Failed to execute: {error}"),
+                success: false,
+                exit_code: Some(EXIT_CODE_INTERNAL_ERROR),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                timed_out: false,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            };
+        }
+    };
 
     #[cfg(target_os = "linux")]
     let scope = process.scope.clone();
@@ -808,7 +861,7 @@ async fn run_shell_command_with_mode(
         cwd,
         timeout_ms,
         max_capture_bytes,
-        force_sandbox,
+        sandbox,
         scope,
         &result,
     )
@@ -842,7 +895,7 @@ async fn retry_scoped_launch_without_scope(
     cwd: &Path,
     timeout_ms: u64,
     max_capture_bytes: usize,
-    force_sandbox: bool,
+    sandbox: SandboxMode,
     scope: Option<PathBuf>,
     failed: &ProcessRunResult,
 ) -> Option<ProcessRunResult> {
@@ -853,7 +906,7 @@ async fn retry_scoped_launch_without_scope(
     })?;
     crate::linux_sandbox::mark_scope_unusable(&scope);
 
-    let process = spawn_shell_command_with_mode(command, workspace_root, cwd, force_sandbox)
+    let process = spawn_shell_command_with_mode(command, workspace_root, cwd, sandbox)
         .await
         .ok()?;
     Some(run_spawned_process(process, Instant::now(), timeout_ms, max_capture_bytes).await)
@@ -991,6 +1044,36 @@ mod tests {
         path
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn production_linux_shell_follows_the_sandbox_setting() {
+        let _env = crate::test_serialization::lock_env();
+        let root = workspace("sandbox-setting");
+
+        let direct = production_linux_shell_command("true", &root, &root, false)
+            .expect("prepare a direct shell");
+        assert_eq!(direct.command.as_std().get_program(), "/bin/bash");
+        assert!(
+            direct.cleanup_dir.is_none(),
+            "a direct shell has no sandbox scratch"
+        );
+        assert!(
+            direct.scope.is_none(),
+            "a direct shell runs without a memory scope"
+        );
+
+        // Hosts without bubblewrap cannot prepare the sandbox; where it can be
+        // prepared it must not be the direct shell.
+        if let Ok(sandboxed) = production_linux_shell_command("true", &root, &root, true) {
+            assert_ne!(sandboxed.command.as_std().get_program(), "/bin/bash");
+            assert!(sandboxed.cleanup_dir.is_some());
+            if let Some(scratch) = sandboxed.cleanup_dir {
+                let _ = std::fs::remove_dir_all(scratch);
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn capture_reader_preserves_partial_output_on_read_error() {
         let captured = capture_reader(PartialThenError { emitted: false }, 1024).await;
@@ -1041,13 +1124,17 @@ mod tests {
     #[tokio::test]
     async fn spawn_shell_command_denies_wsl_shutdown_before_spawn() {
         let root = workspace("deny-vm-bounce");
-        let error =
-            match spawn_shell_command("/mnt/c/Windows/System32/wsl.exe --shutdown", &root, &root)
-                .await
-            {
-                Ok(_) => panic!("wsl --shutdown must be denied before spawn"),
-                Err(error) => error,
-            };
+        let error = match spawn_shell_command(
+            "/mnt/c/Windows/System32/wsl.exe --shutdown",
+            &root,
+            &root,
+            true,
+        )
+        .await
+        {
+            Ok(_) => panic!("wsl --shutdown must be denied before spawn"),
+            Err(error) => error,
+        };
         assert!(
             error.to_string().contains("DENIED (operator-only)"),
             "unexpected error: {error}"
@@ -1064,7 +1151,7 @@ mod tests {
         } else {
             "printf 'hello\\n'"
         };
-        let result = run_shell_command(command, &root, &root, 5_000, 1024).await;
+        let result = run_shell_command(command, &root, &root, true, 5_000, 1024).await;
         assert!(result.success, "stderr: {}", result.stderr);
         assert_eq!(result.exit_code, Some(0));
         assert_eq!(result.stdout.trim(), "hello");
@@ -1081,7 +1168,7 @@ mod tests {
         } else {
             "printf '%*s' 200000 ''; printf '%*s' 200000 '' >&2"
         };
-        let result = run_shell_command(command, &root, &root, 5_000, 4_096).await;
+        let result = run_shell_command(command, &root, &root, true, 5_000, 4_096).await;
         assert!(
             result.success,
             "large-output command failed: {}",
@@ -1099,7 +1186,7 @@ mod tests {
     async fn signalled_command_reports_signal_in_stderr() {
         let _env = crate::test_serialization::lock_env();
         let root = workspace("signal-diagnostic");
-        let result = run_shell_command("kill -KILL $$", &root, &root, 5_000, 1024).await;
+        let result = run_shell_command("kill -KILL $$", &root, &root, true, 5_000, 1024).await;
         assert!(!result.success);
         assert_eq!(result.exit_code, Some(137));
         assert!(
@@ -1120,7 +1207,7 @@ mod tests {
         } else {
             "sleep 0.7; printf survived > sentinel.txt"
         };
-        let result = run_shell_command(command, &root, &root, 100, 1024).await;
+        let result = run_shell_command(command, &root, &root, true, 100, 1024).await;
         assert!(result.timed_out);
         assert_eq!(result.exit_code, Some(EXIT_CODE_TIMEOUT));
         tokio::time::sleep(Duration::from_millis(900)).await;
@@ -1141,7 +1228,7 @@ mod tests {
         } else {
             "(sleep 0.8; printf survived > descendant.txt) & sleep 5"
         };
-        let result = run_shell_command(command, &root, &root, 150, 1024).await;
+        let result = run_shell_command(command, &root, &root, true, 150, 1024).await;
         assert!(result.timed_out);
         tokio::time::sleep(Duration::from_millis(1_000)).await;
         assert!(
@@ -1161,7 +1248,7 @@ mod tests {
         } else {
             "(sleep 0.8; printf survived > detached.txt) & printf 'root-done\\n'"
         };
-        let result = run_shell_command(command, &root, &root, 5_000, 1024).await;
+        let result = run_shell_command(command, &root, &root, true, 5_000, 1024).await;
         assert!(result.success, "root command failed: {}", result.stderr);
         assert!(result.stdout.contains("root-done"));
         tokio::time::sleep(Duration::from_millis(1_000)).await;
@@ -1184,7 +1271,7 @@ mod tests {
         };
         let root_for_task = root.clone();
         let task = tokio::spawn(async move {
-            run_shell_command(command, &root_for_task, &root_for_task, 5_000, 1024).await
+            run_shell_command(command, &root_for_task, &root_for_task, true, 5_000, 1024).await
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         task.abort();

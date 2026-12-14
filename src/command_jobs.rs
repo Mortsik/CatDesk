@@ -138,6 +138,9 @@ struct CommandJob {
     command: String,
     workspace_root: PathBuf,
     cwd: PathBuf,
+    /// The operator's sandbox setting when the job was started, so a toggle
+    /// in the TUI never changes how an already-accepted job runs.
+    sandbox_enabled: bool,
     owner_session: Option<String>,
     started_at_unix_ms: u64,
     timeout_ms: u64,
@@ -160,6 +163,7 @@ impl CommandJob {
             command,
             cwd.clone(),
             cwd,
+            true,
             timeout_ms,
             DEFAULT_ABANDON_AFTER_MS,
             None,
@@ -173,6 +177,7 @@ impl CommandJob {
         command: String,
         workspace_root: PathBuf,
         cwd: PathBuf,
+        sandbox_enabled: bool,
         timeout_ms: u64,
         abandon_after_ms: u64,
         change_session: Option<ChangeSession>,
@@ -186,6 +191,7 @@ impl CommandJob {
                 command,
                 workspace_root,
                 cwd,
+                sandbox_enabled,
                 owner_session,
                 started_at_unix_ms: unix_now_ms(),
                 timeout_ms,
@@ -214,6 +220,7 @@ impl CommandJob {
             cwd: self.cwd.to_string_lossy().into_owned(),
             workspace_root: self.workspace_root.to_string_lossy().into_owned(),
             owner_session: self.owner_session.clone(),
+            sandbox_enabled: self.sandbox_enabled,
             timeout_ms: self.timeout_ms,
             started_at_ms: self.started_at_unix_ms,
             state: runtime.state,
@@ -262,6 +269,8 @@ impl CommandJob {
             command: record.command,
             workspace_root: PathBuf::from(record.workspace_root),
             cwd: PathBuf::from(record.cwd),
+            // A recovered Queued job is launched again: keep its setting.
+            sandbox_enabled: record.sandbox_enabled,
             owner_session: record.owner_session,
             started_at_unix_ms: record.started_at_ms,
             timeout_ms: record.timeout_ms,
@@ -479,6 +488,7 @@ impl CommandJobManager {
             command,
             cwd.clone(),
             cwd,
+            true,
             timeout_ms,
             request_key,
             None,
@@ -492,6 +502,7 @@ impl CommandJobManager {
         command: String,
         workspace_root: PathBuf,
         cwd: PathBuf,
+        sandbox_enabled: bool,
         timeout_ms: u64,
         request_key: Option<String>,
         change_session: Option<ChangeSession>,
@@ -523,6 +534,7 @@ impl CommandJobManager {
                 if job.command != command
                     || job.workspace_root != workspace_root
                     || job.cwd != cwd
+                    || job.sandbox_enabled != sandbox_enabled
                     || job.timeout_ms != timeout_ms
                 {
                     return Err(
@@ -541,6 +553,7 @@ impl CommandJobManager {
             command,
             workspace_root,
             cwd,
+            sandbox_enabled,
             timeout_ms,
             self.abandon_after_ms,
             change_session,
@@ -980,6 +993,7 @@ async fn run_job(job: Arc<CommandJob>, mut cancel_rx: watch::Receiver<bool>) {
         &job.command,
         &job.workspace_root,
         &job.cwd,
+        job.sandbox_enabled,
     )
     .await
     {
@@ -1230,6 +1244,7 @@ mod tests {
             cwd: dir.to_string_lossy().into_owned(),
             workspace_root: dir.to_string_lossy().into_owned(),
             owner_session: None,
+            sandbox_enabled: true,
             timeout_ms: 60_000,
             started_at_ms: unix_now_ms().saturating_sub(1_000),
             state: CommandJobState::Running,
@@ -1303,6 +1318,7 @@ mod tests {
                 "sleep 30".into(),
                 dir.clone(),
                 dir.clone(),
+                true,
                 60_000,
                 None,
                 None,
@@ -1470,6 +1486,7 @@ mod tests {
                 command.into(),
                 root.clone(),
                 root.clone(),
+                true,
                 5_000,
                 None,
                 Some(session),
@@ -1971,6 +1988,7 @@ mod tests {
                 command.to_string(),
                 root.clone(),
                 root.clone(),
+                true,
                 10_000,
                 None,
                 None,
@@ -1983,6 +2001,7 @@ mod tests {
                 command.to_string(),
                 root.clone(),
                 root.clone(),
+                true,
                 10_000,
                 None,
                 None,
@@ -2127,6 +2146,7 @@ mod tests {
             cwd: dir.to_string_lossy().into_owned(),
             workspace_root: dir.to_string_lossy().into_owned(),
             owner_session: None,
+            sandbox_enabled: true,
             timeout_ms: 10_000,
             started_at_ms: unix_now_ms().saturating_sub(1_000),
             state: CommandJobState::Queued,
@@ -2134,6 +2154,23 @@ mod tests {
             finished_at_ms: None,
             elapsed_ms: None,
         }
+    }
+
+    #[test]
+    fn recovered_queued_job_keeps_the_sandbox_setting_it_was_accepted_under() {
+        let root = workspace("recover-sandbox-setting");
+        let mut record = persisted_queued_record(&root, "true");
+        record.sandbox_enabled = false;
+        let (job, _cancel_rx) =
+            CommandJob::recovered(record, CommandJobState::Queued, JobStore::disabled());
+        assert!(
+            !job.sandbox_enabled,
+            "a job accepted unsandboxed must not be relaunched sandboxed, or vice versa"
+        );
+        let runtime = job.runtime.try_lock().expect("runtime lock");
+        assert!(!job.to_record(&runtime).sandbox_enabled);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -2282,6 +2319,39 @@ mod tests {
         assert!(!first.deduplicated);
         assert!(second.deduplicated);
         assert_eq!(first.snapshot.job_id, second.snapshot.job_id);
+        let _ = manager.cancel(&first.snapshot.job_id).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn duplicate_request_key_rejects_a_changed_sandbox_setting() {
+        let _env = env_lock();
+        let root = workspace("dedup-sandbox");
+        let manager = CommandJobManager::new();
+        let command = if cfg!(windows) {
+            "Start-Sleep -Milliseconds 300"
+        } else {
+            "sleep 0.3"
+        };
+        let start = |sandbox_enabled| {
+            manager.start_with_change_session(
+                command.to_string(),
+                root.clone(),
+                root.clone(),
+                sandbox_enabled,
+                5_000,
+                Some("request-sandbox".into()),
+                None,
+                None,
+            )
+        };
+        let first = start(true).await.expect("start sandboxed job");
+        let replay = start(false).await;
+        assert_eq!(
+            replay.err().as_deref(),
+            Some("the same MCP request id was reused with different start_command arguments"),
+            "a replay must not run the command under a different sandbox setting"
+        );
         let _ = manager.cancel(&first.snapshot.job_id).await;
         let _ = std::fs::remove_dir_all(root);
     }

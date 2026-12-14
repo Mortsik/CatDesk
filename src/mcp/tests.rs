@@ -630,6 +630,61 @@ async fn start_command_idempotency_is_namespaced_by_client_session() {
 }
 
 #[tokio::test]
+async fn start_command_replay_after_a_sandbox_toggle_is_rejected_without_a_second_job() {
+    let _env = env_lock();
+    let workspace_root =
+        std::env::temp_dir().join(format!("catdesk-mcp-sandbox-replay-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&workspace_root).expect("create workspace");
+    let workspace_root_str = workspace_root.to_string_lossy().into_owned();
+    let command_jobs = CommandJobManager::new();
+    let command = if cfg!(windows) {
+        "Start-Sleep -Seconds 5"
+    } else {
+        "sleep 5"
+    };
+    let req = tool_call_request("start_command", json!({ "command": command }));
+    let start = || {
+        handle_tools_call_with_session(
+            &req,
+            &workspace_root_str,
+            1,
+            Mode::Both,
+            ToolMode::MultiTools,
+            false,
+            &command_jobs,
+            &None,
+            ShowDetailMode::Disable,
+            Some("session-a"),
+            None,
+        )
+    };
+
+    let first = start().await;
+    let first_result = first.result.as_ref().expect("missing first result");
+    assert_ne!(first_result.get("isError"), Some(&json!(true)));
+
+    let replay = {
+        let _sandbox = SandboxEnabledOverride::set(false);
+        start().await
+    };
+    let replay_result = replay.result.as_ref().expect("missing replay result");
+    assert_eq!(replay_result.get("isError"), Some(&json!(true)));
+    assert!(
+        result_text(&replay)
+            .contains("the same MCP request id was reused with different start_command arguments"),
+        "unexpected replay result: {}",
+        result_text(&replay)
+    );
+    assert_eq!(
+        command_jobs.cancel_session("session-a").await,
+        1,
+        "the replay must not have started a second job"
+    );
+
+    let _ = std::fs::remove_dir_all(workspace_root);
+}
+
+#[tokio::test]
 async fn command_jobs_cannot_be_polled_or_cancelled_across_client_sessions() {
     let _env = env_lock();
     let workspace_root =
@@ -3195,6 +3250,67 @@ fn handoff_setting_defaults_off_and_fails_closed() {
         toml::from_str("theme = \"neon\"\nmode = \"both\"\ntoolMode = \"multiTools\"\n")
             .expect("parse config without handoff_enabled");
     assert!(!legacy.handoff_enabled);
+}
+
+#[test]
+fn sandbox_setting_defaults_on_and_fails_closed() {
+    use crate::state::{AppConfig, sandbox_enabled_from};
+    assert!(sandbox_enabled_from(Ok(AppConfig::default())));
+    assert!(!sandbox_enabled_from(Ok(AppConfig {
+        sandbox_enabled: false,
+        ..AppConfig::default()
+    })));
+    assert!(sandbox_enabled_from(Err(std::io::Error::other(
+        "unreadable config"
+    ))));
+    let legacy: AppConfig =
+        toml::from_str("theme = \"neon\"\nmode = \"both\"\ntoolMode = \"multiTools\"\n")
+            .expect("parse config without sandboxEnabled");
+    assert!(legacy.sandbox_enabled);
+}
+
+#[test]
+fn sandbox_setting_reader_falls_back_to_enabled_once_the_config_is_unreadable() {
+    use crate::state::{AppConfig, sandbox_enabled_at};
+    let dir = std::env::temp_dir().join(format!("catdesk-sandbox-reader-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("config.toml");
+    let disabled = toml::to_string(&AppConfig {
+        sandbox_enabled: false,
+        ..AppConfig::default()
+    })
+    .expect("serialize config");
+    std::fs::write(&path, &disabled).expect("write config");
+    assert!(
+        !sandbox_enabled_at(&path),
+        "a readable disabled setting applies"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            .expect("make config unreadable");
+        // Root reads through permission bits; the check only means something
+        // when the read really fails.
+        if std::fs::read_to_string(&path).is_err() {
+            assert!(
+                sandbox_enabled_at(&path),
+                "an unreadable config must fall back to the sandbox"
+            );
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restore permissions");
+        assert!(!sandbox_enabled_at(&path));
+    }
+
+    std::fs::remove_file(&path).expect("remove config");
+    std::fs::create_dir(&path).expect("block config path");
+    assert!(
+        sandbox_enabled_at(&path),
+        "a config path that cannot be read must fall back to the sandbox"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

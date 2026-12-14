@@ -26,12 +26,21 @@ pub struct JobRecord {
     pub workspace_root: String,
     #[serde(default)]
     pub owner_session: Option<String>,
+    /// Sandbox setting the job was accepted under; a recovered Queued job is
+    /// launched again and must keep it. Records written before the setting
+    /// existed ran sandboxed.
+    #[serde(default = "default_sandbox_enabled")]
+    pub sandbox_enabled: bool,
     pub timeout_ms: u64,
     pub started_at_ms: u64,
     pub state: CommandJobState,
     pub exit_code: Option<i32>,
     pub finished_at_ms: Option<u64>,
     pub elapsed_ms: Option<u64>,
+}
+
+fn default_sandbox_enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default)]
@@ -182,6 +191,7 @@ mod tests {
             cwd: "/w".into(),
             workspace_root: "/w".into(),
             owner_session: None,
+            sandbox_enabled: false,
             timeout_ms: 60_000,
             started_at_ms: 1_000,
             state,
@@ -189,6 +199,28 @@ mod tests {
             finished_at_ms: Some(2_000),
             elapsed_ms: Some(1_000),
         }
+    }
+
+    #[test]
+    fn record_keeps_its_sandbox_setting_and_legacy_records_default_to_sandboxed() {
+        let (store, dir) = temp_store();
+        store.write(&sample_record(CommandJobState::Queued));
+        let records = store.read_all();
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].sandbox_enabled);
+
+        let mut legacy =
+            serde_json::to_value(sample_record(CommandJobState::Queued)).expect("serialize record");
+        let object = legacy.as_object_mut().expect("record object");
+        let key = object
+            .keys()
+            .find(|key| key.to_ascii_lowercase().replace('_', "") == "sandboxenabled")
+            .cloned()
+            .expect("serialized sandbox field");
+        object.remove(&key);
+        let legacy: JobRecord = serde_json::from_value(legacy).expect("parse legacy record");
+        assert!(legacy.sandbox_enabled);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -169,6 +169,7 @@ CatDesk is a coding tool and a custom connector. Always use CatDesk if the user 
   <em>3.9 GB Memory usage🥹</em>
 </p>
 
+- On Linux, `run_command` and `start_command` run inside a bubblewrap sandbox with a memory limit. TUI Settings → `Command sandbox` turns it off (a second Enter confirms); do this only for trusted workloads, because commands then run directly through `/bin/bash` with no confinement and no memory limit. The setting is saved as `sandboxEnabled` in `~/.catdesk/config.toml`, applies to the next command without restarting CatDesk or refreshing the connector, and has no effect on macOS or Windows.
 - If you change MCP-related settings (including the tool mode or enabling/disabling the widget), you will need to start a new chat and refresh CatDesk in [settings](https://chatgpt.com/#settings/Plugins). The most reliable way is to remove CatDesk and reinstall it (steps 2–7).
 
 <table align="center">

@@ -807,6 +807,50 @@ fn handoff_enabled_from(config: std::io::Result<crate::state::AppConfig>) -> boo
     config.is_ok_and(|config| config.handoff_enabled)
 }
 
+/// Command sandbox setting (upstream d0ca9156), read from disk on every
+/// run_command/start_command so a TUI toggle reaches the next command. Not
+/// through `cached_app_config`: its length+mtime key can keep serving a
+/// disabled setting after the file stops being readable, and the fallback
+/// for an unreadable config must be the sandbox.
+#[cfg(not(test))]
+pub(crate) fn current_sandbox_enabled() -> bool {
+    crate::state::app_config_path().map_or(true, |path| crate::state::sandbox_enabled_at(&path))
+}
+
+// The Linux test build never sandboxes through the configured path (see
+// `process_runner::shell_command`); tests default to the shipped setting and
+// change it through `SandboxEnabledOverride`.
+#[cfg(test)]
+thread_local! {
+    static SANDBOX_ENABLED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+pub(crate) fn current_sandbox_enabled() -> bool {
+    SANDBOX_ENABLED_FOR_TEST.with(std::cell::Cell::get)
+}
+
+/// Restores the previous value on drop; `!Send` like `HandoffEnabledOverride`.
+#[cfg(test)]
+pub(crate) struct SandboxEnabledOverride(bool, std::marker::PhantomData<*const ()>);
+
+#[cfg(test)]
+impl SandboxEnabledOverride {
+    pub(crate) fn set(enabled: bool) -> Self {
+        Self(
+            SANDBOX_ENABLED_FOR_TEST.with(|cell| cell.replace(enabled)),
+            std::marker::PhantomData,
+        )
+    }
+}
+
+#[cfg(test)]
+impl Drop for SandboxEnabledOverride {
+    fn drop(&mut self) {
+        SANDBOX_ENABLED_FOR_TEST.with(|cell| cell.set(self.0));
+    }
+}
+
 // Tests default to enabled so existing tool inventories stay stable; the
 // disabled path is exercised through `HandoffEnabledOverride`.
 #[cfg(test)]

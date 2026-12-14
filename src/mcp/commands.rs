@@ -21,7 +21,7 @@ use crate::mcp::jsonrpc::{
     tool_error_response_with_structured, tool_name_from_request,
     tool_success_response_with_structured,
 };
-use crate::mcp::{read_only_blocked_response, tool_is_read_only};
+use crate::mcp::{current_sandbox_enabled, read_only_blocked_response, tool_is_read_only};
 
 /// Fill input-side defaults for high-volume CDP tools, bounding the work the
 /// upstream DevTools peer does BEFORE the output-side response budget trims
@@ -246,6 +246,7 @@ pub(crate) async fn handle_start_command(
         } else {
             command_text.to_string()
         };
+    let sandbox_enabled = current_sandbox_enabled();
     let request_key = session_namespace.and_then(|session_namespace| {
         req.id.as_ref().map(|id| {
             let mut session_hasher = DefaultHasher::new();
@@ -254,6 +255,10 @@ pub(crate) async fn handle_start_command(
             let mut args_hasher = DefaultHasher::new();
             effective_command.hash(&mut args_hasher);
             cwd.hash(&mut args_hasher);
+            // The sandbox setting stays out of the key on purpose: a replay
+            // after a TUI toggle must find the accepted job, where the
+            // manager rejects it for the changed setting instead of running
+            // the command a second time.
             timeout_ms.hash(&mut args_hasher);
             format!(
                 "start_command:{session_hash:016x}:{id}:{:016x}",
@@ -272,6 +277,7 @@ pub(crate) async fn handle_start_command(
             effective_command,
             Path::new(workspace_root).to_path_buf(),
             cwd,
+            sandbox_enabled,
             timeout_ms,
             request_key,
             change_session,
@@ -489,6 +495,7 @@ pub(crate) async fn handle_run_command(
         &effective_command,
         Path::new(workspace_root),
         &cwd,
+        current_sandbox_enabled(),
         effective_timeout,
     )
     .await;

@@ -129,11 +129,13 @@ fn settings_renders_traditional_chinese_theme_names_and_descriptions() {
                 WidgetCornerStyle::Rounded,
                 UiLanguage::TraditionalChinese,
                 false,
+                true,
                 false,
                 "test-slug",
                 None,
                 &UsageTotals::default(),
                 0,
+                false,
                 false,
             )
         })
@@ -1613,4 +1615,49 @@ fn tui_header_places_package_version_at_top_right() {
 
     assert!(row.contains("CatDesk"));
     assert!(row.ends_with(&format!("{version} │")));
+}
+
+#[test]
+fn settings_sandbox_row_shows_state_and_disable_warning() {
+    let theme = super::theme::all()[0];
+    let render = |sandbox_enabled: bool, confirm_disable_sandbox: bool| {
+        let mut terminal = Terminal::new(TestBackend::new(200, 80)).expect("create terminal");
+        terminal
+            .draw(|frame| {
+                draw_settings(
+                    frame,
+                    &theme,
+                    ToolMode::MultiTools,
+                    crate::state::ShowDetailMode::Expanded,
+                    WidgetCornerStyle::Rounded,
+                    UiLanguage::English,
+                    false,
+                    sandbox_enabled,
+                    false,
+                    "test-slug",
+                    None,
+                    &UsageTotals::default(),
+                    0,
+                    false,
+                    confirm_disable_sandbox,
+                )
+            })
+            .expect("draw settings");
+        terminal_buffer_text(&terminal)
+    };
+
+    let enabled = render(true, false);
+    assert!(
+        enabled.contains("Command sandbox"),
+        "missing sandbox section"
+    );
+    assert!(enabled.contains("Sandbox run_command and start_command"));
+    assert!(enabled.contains("uses bubblewrap"));
+    assert!(!enabled.contains("Press Enter again to confirm"));
+
+    let confirming = render(true, true);
+    assert!(confirming.contains("Press Enter again to confirm"));
+
+    let disabled = render(false, false);
+    assert!(disabled.contains("[disabled]"));
 }

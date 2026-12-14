@@ -262,12 +262,14 @@ pub async fn run_command(
     command: &str,
     workspace_root: &Path,
     cwd: &Path,
+    sandbox_enabled: bool,
     timeout_ms: u64,
 ) -> CommandResult {
     let result = crate::process_runner::run_shell_command(
         command,
         workspace_root,
         cwd,
+        sandbox_enabled,
         timeout_ms,
         MAX_BUFFER_BYTES,
     )
@@ -1338,7 +1340,7 @@ mod tests {
             "basename \"$PWD\""
         };
 
-        let result = run_command(command, &workspace_root, &workspace_root, 10_000).await;
+        let result = run_command(command, &workspace_root, &workspace_root, true, 10_000).await;
 
         assert!(result.success, "stderr: {}", result.stderr);
         assert_eq!(result.stdout.trim(), leaf);
@@ -1358,7 +1360,7 @@ mod tests {
         std::fs::create_dir_all(&workspace_root).expect("create workspace");
         let command = "printf 'HEAD-MARKER\\n'; head -c 1100000 /dev/zero | tr '\\0' x; printf '\\nTAIL-MARKER\\n'";
 
-        let result = run_command(command, &workspace_root, &workspace_root, 10_000).await;
+        let result = run_command(command, &workspace_root, &workspace_root, true, 10_000).await;
 
         assert!(result.success, "stderr: {}", result.stderr);
         assert!(
@@ -1391,7 +1393,7 @@ mod tests {
         std::fs::create_dir_all(&workspace_root).expect("create workspace");
         let command = "{ printf 'ERR-HEAD-MARKER\\n'; head -c 1100000 /dev/zero | tr '\\0' e; printf '\\nERR-TAIL-MARKER\\n'; } >&2";
 
-        let result = run_command(command, &workspace_root, &workspace_root, 10_000).await;
+        let result = run_command(command, &workspace_root, &workspace_root, true, 10_000).await;
 
         assert!(result.success, "stderr capture command failed");
         assert!(

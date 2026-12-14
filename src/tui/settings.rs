@@ -3,7 +3,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::state::{
-    SharedState, ShowDetailMode, ToolMode, UiLanguage, UsageTotals, WidgetCornerStyle,
+    AppState, SharedState, ShowDetailMode, ToolMode, UiLanguage, UsageTotals, WidgetCornerStyle,
     load_app_config, save_widget_corner_style,
 };
 use crate::theme;
@@ -24,14 +24,16 @@ pub(crate) async fn run_settings(
         .map(|config| config.widget_corner_style)
         .unwrap_or_default();
     let mut confirm_reset_token_billing = false;
+    let mut confirm_disable_sandbox = false;
     let mut selected_row = {
         let app = state.lock().await;
         themes.iter().position(|t| t.id == app.theme).unwrap_or(0)
     };
     let total_rows =
-        themes.len() + tool_modes.len() + show_detail_modes.len() + widget_corner_styles.len() + 5;
+        themes.len() + tool_modes.len() + show_detail_modes.len() + widget_corner_styles.len() + 6;
 
     let mut redraw = true;
+    let mut drawn_sandbox_enabled: Option<bool> = None;
     loop {
         let (
             current_theme,
@@ -40,6 +42,7 @@ pub(crate) async fn run_settings(
             current_ui_language,
             usage_totals,
             set_catdesk_as_co_author,
+            sandbox_enabled,
             handoff_enabled,
             mcp_slug,
             ngrok_domain,
@@ -52,11 +55,20 @@ pub(crate) async fn run_settings(
                 app.ui_language,
                 app.all_time_usage_totals(),
                 app.set_catdesk_as_co_author,
+                // Read from disk on every pass: it is what commands use.
+                app.effective_sandbox_enabled(),
                 app.handoff_enabled,
                 app.mcp_slug.clone(),
                 app.ngrok_domain.clone(),
             )
         };
+        if sandbox_display_is_stale(
+            drawn_sandbox_enabled,
+            sandbox_enabled,
+            &mut confirm_disable_sandbox,
+        ) {
+            redraw = true;
+        }
         if redraw {
             terminal.draw(|f| {
                 draw_settings(
@@ -67,14 +79,17 @@ pub(crate) async fn run_settings(
                     current_widget_corner_style,
                     current_ui_language,
                     set_catdesk_as_co_author,
+                    sandbox_enabled,
                     handoff_enabled,
                     &mcp_slug,
                     ngrok_domain.as_deref(),
                     &usage_totals,
                     selected_row,
                     confirm_reset_token_billing,
+                    confirm_disable_sandbox,
                 )
             })?;
+            drawn_sandbox_enabled = Some(sandbox_enabled);
             redraw = false;
         }
 
@@ -88,10 +103,12 @@ pub(crate) async fn run_settings(
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     KeyCode::Up => {
                         confirm_reset_token_billing = false;
+                        confirm_disable_sandbox = false;
                         selected_row = selected_row.saturating_sub(1);
                     }
                     KeyCode::Down => {
                         confirm_reset_token_billing = false;
+                        confirm_disable_sandbox = false;
                         if selected_row + 1 < total_rows {
                             selected_row += 1;
                         }
@@ -157,6 +174,9 @@ pub(crate) async fn run_settings(
                                         }
                                     }
                                 } else if selected_row == corner_end {
+                                    confirm_disable_sandbox =
+                                        press_sandbox_row(&mut app, confirm_disable_sandbox);
+                                } else if selected_row == corner_end + 1 {
                                     app.set_catdesk_as_co_author = !app.set_catdesk_as_co_author;
                                     let enabled = app.set_catdesk_as_co_author;
                                     app.log(
@@ -167,7 +187,7 @@ pub(crate) async fn run_settings(
                                         ),
                                     );
                                     app.persist_state_with_log();
-                                } else if selected_row == corner_end + 1 {
+                                } else if selected_row == corner_end + 2 {
                                     app.handoff_enabled = !app.handoff_enabled;
                                     let enabled = app.handoff_enabled;
                                     app.log(
@@ -178,13 +198,13 @@ pub(crate) async fn run_settings(
                                         ),
                                     );
                                     app.persist_state_with_log();
-                                } else if selected_row == corner_end + 2 {
-                                    // Keep existing slug, do nothing
                                 } else if selected_row == corner_end + 3 {
+                                    // Keep existing slug, do nothing
+                                } else if selected_row == corner_end + 4 {
                                     app.regenerate_mcp_slug();
                                     app.log("INFO", "Generated new random MCP slug".into());
                                     app.persist_state_with_log();
-                                } else if selected_row == corner_end + 4 {
+                                } else if selected_row == corner_end + 5 {
                                     let current_domain =
                                         app.ngrok_domain.clone().unwrap_or_default();
                                     drop(app);
@@ -215,6 +235,7 @@ pub(crate) async fn run_settings(
                         }
                     }
                     KeyCode::Char('r') => {
+                        confirm_disable_sandbox = false;
                         if !confirm_reset_token_billing {
                             confirm_reset_token_billing = true;
                             continue;
@@ -227,11 +248,69 @@ pub(crate) async fn run_settings(
                     }
                     _ => {
                         confirm_reset_token_billing = false;
+                        confirm_disable_sandbox = false;
                     }
                 }
             }
         }
     }
+}
+
+/// The sandbox setting can change on disk while the settings screen is open
+/// (another process, an editor). Returns whether the screen must redraw to
+/// show it; a change also drops a confirmation that was armed for the old
+/// value, so disabling still takes a fresh pair of Enters.
+fn sandbox_display_is_stale(
+    drawn: Option<bool>,
+    current: bool,
+    confirm_disable: &mut bool,
+) -> bool {
+    match drawn {
+        Some(shown) if shown == current => false,
+        Some(_) => {
+            *confirm_disable = false;
+            true
+        }
+        None => true,
+    }
+}
+
+/// Enter on the Command sandbox row; returns the new "confirm disable" state.
+///
+/// Turning the sandbox off takes two presses (the first only arms the
+/// warning); turning it on takes one.
+pub(crate) fn press_sandbox_row(app: &mut AppState, confirm_disable: bool) -> bool {
+    press_sandbox_row_with(app, confirm_disable, AppState::save_sandbox_enabled)
+}
+
+/// [`press_sandbox_row`] with the save step injected. The setting lives only on
+/// disk (commands read it there), so the toggle starts from the value on disk
+/// and reports what is on disk afterwards — also after a failed save, which can
+/// fail before or after the new file was renamed into place, or leave an
+/// unreadable config that falls back to the sandbox.
+fn press_sandbox_row_with(
+    app: &mut AppState,
+    confirm_disable: bool,
+    save: impl FnOnce(&AppState, bool) -> std::io::Result<()>,
+) -> bool {
+    let current = app.effective_sandbox_enabled();
+    if current && !confirm_disable {
+        return true;
+    }
+    let saved = save(app, !current);
+    let in_effect = if app.effective_sandbox_enabled() {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    match saved {
+        Ok(()) => app.log("INFO", format!("Command sandbox: {in_effect}")),
+        Err(error) => app.log(
+            "ERROR",
+            format!("Failed to save the command sandbox setting ({error}); in effect: {in_effect}"),
+        ),
+    }
+    false
 }
 
 pub(crate) fn draw_settings(
@@ -242,12 +321,14 @@ pub(crate) fn draw_settings(
     current_widget_corner_style: WidgetCornerStyle,
     ui_language: UiLanguage,
     set_catdesk_as_co_author: bool,
+    sandbox_enabled: bool,
     handoff_enabled: bool,
     mcp_slug: &str,
     ngrok_domain: Option<&str>,
     usage_totals: &UsageTotals,
     selected_row: usize,
     confirm_reset_token_billing: bool,
+    confirm_disable_sandbox: bool,
 ) {
     let themes = theme::all();
     let tool_modes = ToolMode::all();
@@ -455,7 +536,82 @@ pub(crate) fn draw_settings(
         )]));
     }
 
-    let co_author_row = widget_corner_start + widget_corner_styles.len();
+    let sandbox_row = widget_corner_start + widget_corner_styles.len();
+    let sandbox_selected = sandbox_row == selected_row;
+    let sandbox_marker = if sandbox_selected { ">" } else { " " };
+    let sandbox_name_style = if sandbox_selected {
+        Style::default()
+            .fg(palette.key_fg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette.primary_fg)
+    };
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![Span::styled(
+        ui_language.text("  Command sandbox", "  指令沙盒"),
+        Style::default()
+            .fg(palette.title_fg)
+            .add_modifier(Modifier::BOLD),
+    )]));
+    if sandbox_selected {
+        selected_line_idx = lines.len();
+    }
+    lines.push(Line::from(vec![Span::styled(
+        format!(
+            " {} [{}] {}",
+            sandbox_marker,
+            sandbox_row + 1,
+            ui_language.text(
+                "Sandbox run_command and start_command",
+                "用沙盒執行 run_command 和 start_command"
+            )
+        ),
+        sandbox_name_style,
+    )]));
+    lines.push(Line::from(vec![
+        Span::styled("     ", Style::default()),
+        Span::styled(
+            if sandbox_enabled {
+                ui_language.text("[enabled]", "[已啟用]")
+            } else {
+                ui_language.text("[disabled]", "[已停用]")
+            },
+            Style::default().fg(if sandbox_enabled {
+                palette.success_fg
+            } else {
+                palette.danger_fg
+            }),
+        ),
+    ]));
+    lines.push(Line::from(vec![Span::styled(
+        if confirm_disable_sandbox {
+            ui_language.text(
+                "     Press Enter again to confirm disabling the sandbox.",
+                "     再按一次 Enter 確認停用沙盒。",
+            )
+        } else {
+            ui_language.text(
+                "     On Linux, enabled uses bubblewrap with a memory limit; disabled runs directly through /bin/bash.",
+                "     在 Linux 上，啟用時使用 bubblewrap 並限制記憶體；停用時直接透過 /bin/bash 執行。",
+            )
+        },
+        Style::default().fg(if confirm_disable_sandbox {
+            palette.danger_fg
+        } else {
+            palette.muted_fg
+        }),
+    )]));
+    if confirm_disable_sandbox {
+        lines.push(Line::from(vec![Span::styled(
+            ui_language.text(
+                "     Warning: Linux commands will run directly through /bin/bash, unconfined and without a memory limit.",
+                "     警告：Linux 指令將直接透過 /bin/bash 執行，沒有隔離也沒有記憶體限制。",
+            ),
+            Style::default().fg(palette.danger_fg),
+        )]));
+    }
+
+    let co_author_row = sandbox_row + 1;
     let co_author_selected = co_author_row == selected_row;
     let co_author_marker = if co_author_selected { ">" } else { " " };
     let co_author_name_style = if co_author_selected {
@@ -508,7 +664,7 @@ pub(crate) fn draw_settings(
         Style::default().fg(palette.muted_fg),
     )]));
 
-    let handoff_row = co_author_row + 1;
+    let handoff_row = sandbox_row + 2;
     let handoff_selected = handoff_row == selected_row;
     let handoff_marker = if handoff_selected { ">" } else { " " };
     let handoff_name_style = if handoff_selected {
@@ -560,7 +716,7 @@ pub(crate) fn draw_settings(
         Style::default().fg(palette.muted_fg),
     )]));
 
-    let slug_keep_row = co_author_row + 2;
+    let slug_keep_row = sandbox_row + 3;
     let slug_keep_selected = slug_keep_row == selected_row;
     let slug_keep_marker = if slug_keep_selected { ">" } else { " " };
     let slug_keep_name_style = if slug_keep_selected {
@@ -571,7 +727,7 @@ pub(crate) fn draw_settings(
         Style::default().fg(palette.primary_fg)
     };
 
-    let slug_new_row = co_author_row + 3;
+    let slug_new_row = sandbox_row + 4;
     let slug_new_selected = slug_new_row == selected_row;
     let slug_new_marker = if slug_new_selected { ">" } else { " " };
     let slug_new_name_style = if slug_new_selected {
@@ -582,7 +738,7 @@ pub(crate) fn draw_settings(
         Style::default().fg(palette.primary_fg)
     };
 
-    let domain_row = co_author_row + 4;
+    let domain_row = sandbox_row + 5;
     let domain_selected = domain_row == selected_row;
     let domain_marker = if domain_selected { ">" } else { " " };
     let domain_name_style = if domain_selected {
@@ -768,4 +924,148 @@ pub(crate) fn draw_settings(
             .border_style(Style::default().fg(palette.border_fg)),
     );
     f.render_widget(keys, chunks[2]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{press_sandbox_row, press_sandbox_row_with, sandbox_display_is_stale};
+    use crate::state::AppState;
+    use std::path::{Path, PathBuf};
+    use uuid::Uuid;
+
+    fn app_with_config(name: &str) -> (AppState, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("catdesk-settings-{name}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let config_path = dir.join("config.toml");
+        let app = AppState::new_for_test(8787, dir.to_string_lossy().into_owned(), config_path)
+            .expect("create app state");
+        (app, dir)
+    }
+
+    fn last_log(app: &AppState) -> (&str, &str) {
+        let last = app.logs.last().expect("a log entry");
+        (last.level, &last.message)
+    }
+
+    fn block_config(dir: &Path) {
+        let config_path = dir.join("config.toml");
+        let _ = std::fs::remove_file(&config_path);
+        std::fs::create_dir(&config_path).expect("block config path");
+    }
+
+    #[test]
+    fn an_on_disk_sandbox_change_redraws_and_drops_a_pending_confirmation() {
+        let mut confirm = true;
+        assert!(sandbox_display_is_stale(None, true, &mut confirm));
+        assert!(confirm, "the first draw keeps the state it starts with");
+
+        assert!(!sandbox_display_is_stale(Some(true), true, &mut confirm));
+        assert!(confirm);
+
+        // Shown enabled, now disabled on disk: redraw and disarm.
+        assert!(sandbox_display_is_stale(Some(true), false, &mut confirm));
+        assert!(!confirm);
+
+        let mut confirm = false;
+        assert!(sandbox_display_is_stale(Some(false), true, &mut confirm));
+        assert!(!confirm);
+    }
+
+    #[test]
+    fn disabling_the_sandbox_needs_a_confirming_second_enter() {
+        let (mut app, dir) = app_with_config("sandbox-confirm");
+        assert!(app.effective_sandbox_enabled());
+
+        // First Enter only arms the confirmation.
+        assert!(press_sandbox_row(&mut app, false));
+        assert!(app.effective_sandbox_enabled());
+
+        // Navigating away resets the flag to false in the key loop; the next
+        // Enter must arm again rather than disable.
+        assert!(press_sandbox_row(&mut app, false));
+        assert!(app.effective_sandbox_enabled());
+
+        // The confirming Enter disables and saves.
+        assert!(!press_sandbox_row(&mut app, true));
+        assert!(!app.effective_sandbox_enabled());
+        assert_eq!(last_log(&app), ("INFO", "Command sandbox: disabled"));
+
+        // Re-enabling takes a single Enter.
+        assert!(!press_sandbox_row(&mut app, false));
+        assert!(app.effective_sandbox_enabled());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_toggle_starts_from_the_setting_on_disk() {
+        let (mut app, dir) = app_with_config("sandbox-external");
+
+        // Disabled on disk behind the TUI's back: one Enter re-enables.
+        app.save_sandbox_enabled(false).expect("disable on disk");
+        assert!(!press_sandbox_row(&mut app, false));
+        assert!(app.effective_sandbox_enabled());
+
+        // Enabled on disk again: disabling still needs the confirmation.
+        app.save_sandbox_enabled(true).expect("enable on disk");
+        assert!(press_sandbox_row(&mut app, false));
+        assert!(app.effective_sandbox_enabled());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_failing_before_the_write_reports_the_unchanged_setting() {
+        let (mut app, dir) = app_with_config("sandbox-save-before");
+        assert!(!press_sandbox_row(&mut app, true));
+
+        press_sandbox_row_with(&mut app, false, |_, _| {
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(!app.effective_sandbox_enabled());
+        let (level, message) = last_log(&app);
+        assert_eq!(level, "ERROR");
+        assert!(message.contains("in effect: disabled"), "{message}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_failing_after_the_write_reports_the_new_setting() {
+        let (mut app, dir) = app_with_config("sandbox-save-after");
+
+        // The new file lands, then a later step (permissions, fsync) fails.
+        press_sandbox_row_with(&mut app, true, |app, enabled| {
+            app.save_sandbox_enabled(enabled)?;
+            Err(std::io::Error::other("directory sync failed"))
+        });
+        assert!(!app.effective_sandbox_enabled());
+        let (level, message) = last_log(&app);
+        assert_eq!(level, "ERROR");
+        assert!(message.contains("in effect: disabled"), "{message}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unreadable_config_reports_and_keeps_the_sandbox_fallback() {
+        let (mut app, dir) = app_with_config("sandbox-unreadable");
+        assert!(!press_sandbox_row(&mut app, true));
+        assert!(!app.effective_sandbox_enabled());
+
+        block_config(&dir);
+        assert!(
+            app.effective_sandbox_enabled(),
+            "commands fall back to the sandbox, so the TUI must say enabled"
+        );
+        // Disabling needs the confirmation, then fails to save: still enabled.
+        assert!(press_sandbox_row(&mut app, false));
+        assert!(!press_sandbox_row(&mut app, true));
+        assert!(app.effective_sandbox_enabled());
+        let (level, message) = last_log(&app);
+        assert_eq!(level, "ERROR");
+        assert!(message.contains("in effect: enabled"), "{message}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
