@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::browser::DetectedBrowser;
 use crate::command_jobs::CommandJobManager;
+use crate::tui::layout::DashboardPreference;
 use crate::usage_persistence::UsagePersistence;
 use crate::usage_pricing::CostEstimate;
 
@@ -411,6 +412,15 @@ pub struct AppConfig {
     /// Missing in older configs means enabled: confinement stays the default.
     #[serde(default = "default_sandbox_enabled")]
     pub sandbox_enabled: bool,
+    /// Customised dashboard layout. Absent means the built-in layout; an
+    /// invalid stored layout is dropped on load. Written only by
+    /// `save_dashboard_layout`, never by `persist_state`.
+    #[serde(
+        default,
+        deserialize_with = "tolerant_dashboard_layout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) dashboard_layout: Option<DashboardPreference>,
     pub mode: Mode,
     pub tool_mode: ToolMode,
     #[serde(default)]
@@ -424,6 +434,19 @@ pub struct AppConfig {
     #[serde(default)]
     pub daily_request_counts: DailyRequestCounts,
     pub selected_browser: Option<DetectedBrowser>,
+}
+
+/// A malformed `dashboardLayout` (wrong type, out-of-range or negative
+/// integer, garbage table) reads as absent instead of failing the whole
+/// config. Only this field is lenient: errors in other keys still surface.
+fn tolerant_dashboard_layout<'de, D>(
+    deserializer: D,
+) -> Result<Option<DashboardPreference>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    Ok(DashboardPreference::deserialize(value).ok())
 }
 
 fn default_sandbox_enabled() -> bool {
@@ -448,6 +471,7 @@ impl Default for AppConfig {
             set_catdesk_as_co_author: false,
             handoff_enabled: false,
             sandbox_enabled: true,
+            dashboard_layout: None,
             mode: Mode::Both,
             tool_mode: ToolMode::MultiTools,
             usage_by_model: BTreeMap::new(),
@@ -461,6 +485,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     fn normalized(mut self) -> Self {
+        self.dashboard_layout = self.dashboard_layout.filter(DashboardPreference::is_valid);
         self.ngrok_authtoken = self
             .ngrok_authtoken
             .take()
@@ -897,6 +922,22 @@ where
     config.save_to_path(path)
 }
 
+/// Read-modify-write of the `dashboardLayout` key alone under the config
+/// lock. A layout that fails validation is an error and nothing is written.
+#[allow(dead_code)] // wiring into the dashboard comes in the next phase
+pub(crate) fn save_dashboard_layout_at_path(
+    path: &Path,
+    layout: Option<DashboardPreference>,
+) -> std::io::Result<()> {
+    if layout.as_ref().is_some_and(|layout| !layout.is_valid()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid dashboard layout",
+        ));
+    }
+    update_app_config_at_path(path, |config| config.dashboard_layout = layout)
+}
+
 pub(crate) fn persist_usage_by_model_at_path_if_current(
     path: &Path,
     usage_by_model: BTreeMap<String, UsageTotals>,
@@ -1330,6 +1371,25 @@ impl AppState {
         update_app_config_at_path(&self.config_path, |config| {
             config.sandbox_enabled = enabled;
         })
+    }
+
+    /// The saved dashboard layout, read from disk (invalid layouts are
+    /// already dropped by `load_from_path`). Unreadable config means none.
+    #[allow(dead_code)] // wiring into the dashboard comes in the next phase
+    pub(crate) fn saved_dashboard_layout(&self) -> Option<DashboardPreference> {
+        AppConfig::load_from_path(&self.config_path)
+            .ok()
+            .and_then(|config| config.dashboard_layout)
+    }
+
+    /// Saves only `dashboardLayout` (`None` removes the key), leaving every
+    /// other key as it is on disk. Invalid layouts are rejected unwritten.
+    #[allow(dead_code)] // wiring into the dashboard comes in the next phase
+    pub(crate) fn save_dashboard_layout(
+        &self,
+        layout: Option<DashboardPreference>,
+    ) -> std::io::Result<()> {
+        save_dashboard_layout_at_path(&self.config_path, layout)
     }
 
     pub fn persist_state_with_log(&mut self) {
@@ -2349,6 +2409,176 @@ toolCallCount = 1
             "other keys stay as they were on disk"
         );
 
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    fn temp_app_state(tag: &str) -> (AppState, PathBuf, PathBuf) {
+        let workspace =
+            std::env::temp_dir().join(format!("catdesk-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).expect("create temp workspace");
+        let config_path = workspace.join(APP_CONFIG_FILE_NAME);
+        let app = AppState::from_config_path(
+            8787,
+            workspace.to_string_lossy().into_owned(),
+            config_path.clone(),
+        )
+        .expect("create app state");
+        (app, workspace, config_path)
+    }
+
+    #[test]
+    fn dashboard_layout_round_trips_and_is_absent_when_none() {
+        let (app, workspace, config_path) = temp_app_state("dashboard-layout");
+        app.persist_state().expect("persist default state");
+        let raw = std::fs::read_to_string(&config_path).expect("read config");
+        assert!(!raw.contains("dashboardLayout"), "{raw}");
+        assert_eq!(app.saved_dashboard_layout(), None);
+
+        for layout in [
+            DashboardPreference::Tiled(crate::tui::layout::DashboardLayout::stacked()),
+            DashboardPreference::classic_from_height(30, 19).expect("classic layout"),
+        ] {
+            app.save_dashboard_layout(Some(layout.clone()))
+                .expect("save layout");
+            let raw = std::fs::read_to_string(&config_path).expect("read config");
+            assert!(raw.contains("dashboardLayout"), "{raw}");
+            assert_eq!(app.saved_dashboard_layout(), Some(layout.clone()));
+            let loaded = AppConfig::load_from_path(&config_path).expect("load config");
+            assert_eq!(loaded.dashboard_layout, Some(layout));
+        }
+
+        app.save_dashboard_layout(None).expect("clear layout");
+        let raw = std::fs::read_to_string(&config_path).expect("read config");
+        assert!(!raw.contains("dashboardLayout"), "{raw}");
+        assert_eq!(app.saved_dashboard_layout(), None);
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn malformed_dashboard_layout_reads_as_absent_without_failing_the_config() {
+        let (_app, workspace, config_path) = temp_app_state("dashboard-invalid-load");
+        let malformed = [
+            "[dashboardLayout]\nstatusRatio = 0",
+            "[dashboardLayout]\nstatusRatio = 70000",
+            "[dashboardLayout]\nstatusRatio = -5",
+            "[dashboardLayout]\nstatusRatio = \"wide\"",
+            "[dashboardLayout]\nmascotRatio = 99999999999",
+            "[dashboardLayout]\nnothing = true",
+            "[dashboardLayout]\nmascotRatio = 4000\n[dashboardLayout.root]\ntype = \"bogus\"",
+            "[dashboardLayout]\nroot = 5",
+            "dashboardLayout = 7",
+            "dashboardLayout = \"garbage\"",
+            "dashboardLayout = [1, 2]",
+        ];
+        for fragment in malformed {
+            let mut config = AppConfig::default();
+            config.ui_language = UiLanguage::TraditionalChinese;
+            config.mcp_slug = Some("keepme".to_string());
+            config.save_to_path(&config_path).expect("write config");
+            // Top-level keys must precede any table, so put the fragment first
+            // for scalar forms and last for tables.
+            let base = std::fs::read_to_string(&config_path).expect("read config");
+            let text = if fragment.starts_with('[') {
+                format!("{base}\n{fragment}\n")
+            } else {
+                format!("{fragment}\n{base}")
+            };
+            std::fs::write(&config_path, text).expect("write malformed layout");
+            let loaded = AppConfig::load_from_path(&config_path)
+                .unwrap_or_else(|error| panic!("{fragment}: {error}"));
+            assert_eq!(loaded.dashboard_layout, None, "{fragment}");
+            assert_eq!(loaded.ui_language, UiLanguage::TraditionalChinese);
+            assert_eq!(loaded.mcp_slug.as_deref(), Some("keepme"));
+            // The app still starts on this config.
+            AppState::from_config_path(
+                8787,
+                workspace.to_string_lossy().into_owned(),
+                config_path.clone(),
+            )
+            .unwrap_or_else(|error| panic!("{fragment}: {error}"));
+        }
+
+        AppConfig::default()
+            .save_to_path(&config_path)
+            .expect("reset config");
+        let text = format!(
+            "{}\n[dashboardLayout]\nstatusRatio = 6333\n",
+            std::fs::read_to_string(&config_path).expect("read config")
+        );
+        std::fs::write(&config_path, text).expect("write valid layout");
+        let loaded = AppConfig::load_from_path(&config_path).expect("load config");
+        assert!(loaded.dashboard_layout.is_some());
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn malformed_unrelated_keys_still_fail_the_config_load() {
+        let (_app, workspace, config_path) = temp_app_state("dashboard-unrelated-error");
+        AppConfig::default()
+            .save_to_path(&config_path)
+            .expect("write config");
+        let text = std::fs::read_to_string(&config_path).expect("read config");
+        std::fs::write(
+            &config_path,
+            format!("totalRequestCount = \"many\"\n{text}"),
+        )
+        .expect("write config");
+        assert!(AppConfig::load_from_path(&config_path).is_err());
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn invalid_dashboard_layout_is_rejected_on_save() {
+        let (app, workspace, config_path) = temp_app_state("dashboard-invalid-save");
+        let good = DashboardPreference::classic_from_height(30, 19).expect("classic layout");
+        app.save_dashboard_layout(Some(good.clone()))
+            .expect("save valid layout");
+        let before = std::fs::read_to_string(&config_path).expect("read config");
+
+        let bad = DashboardPreference::Classic {
+            status_ratio: Some(0),
+            mascot_ratio: None,
+            mascot_hidden: false,
+        };
+        let error = app
+            .save_dashboard_layout(Some(bad))
+            .expect_err("invalid layout is rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("read config"),
+            before
+        );
+        assert_eq!(app.saved_dashboard_layout(), Some(good));
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn persist_state_keeps_the_dashboard_layout_that_is_on_disk() {
+        let (mut app, workspace, config_path) = temp_app_state("dashboard-persist");
+        let first = DashboardPreference::classic_from_height(30, 19).expect("classic layout");
+        let second = DashboardPreference::Tiled(crate::tui::layout::DashboardLayout::stacked());
+
+        // The layout changes on disk while this AppState stays alive; an
+        // unrelated save must not overwrite it with anything from memory.
+        app.save_dashboard_layout(Some(first.clone()))
+            .expect("save first");
+        app.ui_language = UiLanguage::English;
+        app.persist_state().expect("persist unrelated state");
+        assert_eq!(app.saved_dashboard_layout(), Some(first));
+
+        app.save_dashboard_layout(Some(second.clone()))
+            .expect("save second");
+        app.ui_language = UiLanguage::TraditionalChinese;
+        app.persist_state().expect("persist unrelated state");
+        assert_eq!(app.saved_dashboard_layout(), Some(second.clone()));
+        let saved = AppConfig::load_from_path(&config_path).expect("load config");
+        assert_eq!(saved.ui_language, UiLanguage::TraditionalChinese);
+
+        // And the dedicated saver leaves unrelated keys as they are on disk.
+        app.save_dashboard_layout(None).expect("clear layout");
+        let saved = AppConfig::load_from_path(&config_path).expect("load config");
+        assert_eq!(saved.ui_language, UiLanguage::TraditionalChinese);
+        assert_eq!(saved.dashboard_layout, None);
         let _ = std::fs::remove_dir_all(workspace);
     }
 

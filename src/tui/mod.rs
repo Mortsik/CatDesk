@@ -4,6 +4,7 @@ pub(crate) mod clipboard;
 pub(crate) mod connector_notice;
 pub(crate) mod dashboard;
 pub(crate) mod flow;
+pub(crate) mod layout;
 pub(crate) mod logs;
 pub(crate) mod ngrok_setup;
 pub(crate) mod settings;
